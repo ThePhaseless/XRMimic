@@ -19,16 +19,16 @@
 //! every time and as fast as the app renders. The control API can hold
 //! frames back and hand them out one by one ([`FrameGate`]).
 
-use crate::shared::{Image, Picture, Shared, WindowRequest, WindowState};
+use crate::shared::{Image, Mutex, Picture, Shared, WindowRequest, WindowState};
 use crate::xlog;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar};
 use std::time::Duration;
 use xrmimic_core::device::DeviceProfile;
 use xrmimic_core::haptics::Vibration;
 use xrmimic_core::math::Pose;
-use xrmimic_core::sim::{ControllerInput, SimState};
+use xrmimic_core::sim::{ControllerInput, SessionLimit, SimState};
 use xrmimic_core::timing::FrameClock;
 
 /// The device the runtime pretends to be (the Device tab's settings; the
@@ -62,8 +62,6 @@ pub trait Headset: Send {
     /// The simulated user as of now: head, controllers (poses and inputs),
     /// hands, a controller put down. A copy: the user keeps moving.
     fn user(&self) -> SimState;
-    /// Both eyes' poses (STAGE space) as of now, with the device's current IPD.
-    fn eye_poses(&self) -> [Pose; 2];
     /// The user put the controllers down and uses tracked hands.
     fn hands(&self) -> bool;
     /// The interaction profile the session reports and the app's bindings in
@@ -130,7 +128,7 @@ impl FrameGate {
             s.waiting += 1;
             self.changed.notify_all();
             while s.paused && s.allowed == 0 && !s.open {
-                s = self.changed.wait(s).unwrap();
+                s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
             }
             s.waiting -= 1;
         }
@@ -160,7 +158,8 @@ impl FrameGate {
     /// Wait until the allowed frames have started, up to `timeout`; true if they did.
     pub fn wait_drained(&self, timeout: Duration) -> bool {
         let s = self.state.lock().unwrap();
-        let (s, r) = self.changed.wait_timeout_while(s, timeout, |s| s.allowed > 0 && !s.open).unwrap();
+        let (s, r) =
+            self.changed.wait_timeout_while(s, timeout, |s| s.allowed > 0 && !s.open).unwrap_or_else(|e| e.into_inner());
         drop(s);
         !r.timed_out()
     }
@@ -207,6 +206,10 @@ pub trait HeadsetControl: Send + Sync {
     fn set_gaze(&self, yaw: Option<f32>, pitch: Option<f32>);
     /// Put the headset on or take it off (XR_EXT_user_presence).
     fn set_present(&self, on: bool);
+    /// The furthest the session may go (standby, a headset menu, a loss).
+    fn limit_session(&self, limit: SessionLimit);
+    /// Recenter LOCAL and LOCAL_FLOOR (with `stage`, STAGE too) under the head.
+    fn recenter(&self, stage: bool);
     /// What the control API holds on a hand.
     fn held_by_control(&self, hand: usize) -> ControllerInput;
     /// Replace what the control API holds on a hand.
@@ -262,20 +265,62 @@ pub struct LocalHeadset {
     control: Arc<LocalControl>,
 }
 
+/// The newest headset's control, kept when its session ends: the user stays,
+/// may be changed between sessions, and is there when the app starts VR again.
+static LAST: LastControl = Mutex::new(None);
+
+/// The control of an app's newest session: its next one starts with that
+/// user. (xrmimic-server serves several apps and keeps one for each.)
+pub type LastControl = Mutex<Option<Arc<LocalControl>>>;
+
+/// The app whose process this is.
+pub static OWN_APP: LastControl = Mutex::new(None);
+
+/// The user of the newest session, also once it has ended.
+pub fn last_control() -> Option<Arc<dyn HeadsetControl>> {
+    LAST.lock().unwrap().clone().map(|c| c as _)
+}
+
+/// The newest session's frame gate: paused, the next session's frames wait.
+pub fn last_gate() -> Option<Arc<FrameGate>> {
+    LAST.lock().unwrap().as_ref().map(|c| c.shared.gate.clone())
+}
+
+/// The app is gone: no session of it will start with this user any more.
+pub fn forget_app(app: &LastControl) {
+    let mut last = LAST.lock().unwrap();
+    let app = app.lock().unwrap().take();
+    if last.as_ref().zip(app.as_ref()).is_some_and(|(l, a)| Arc::ptr_eq(l, a)) {
+        *last = None;
+    }
+}
+
+/// Tests: the next session starts with a user of its own.
+#[cfg(all(test, target_os = "linux"))]
+pub fn forget_user() {
+    *LAST.lock().unwrap() = None;
+    *OWN_APP.lock().unwrap() = None;
+}
+
 impl LocalHeadset {
     /// The frame target for the session's graphics.
     pub fn frame_target() -> FrameTarget {
         Arc::new(Shared::default())
     }
 
-    /// Start the headset: the simulated user at the device's eye height, its
-    /// thread, the window on the graphics' adapter, and the frame clock at
-    /// the device's refresh rate (XRMIMIC_REFRESH overrides it;
-    /// XRMIMIC_CLOCK=step steps it per frame).
+    /// Start the headset: the simulated user at the device's eye height, or as
+    /// the app's last session left them (`app`), its thread, the window on the
+    /// graphics' adapter, and the frame clock at the device's refresh rate
+    /// (XRMIMIC_REFRESH overrides it; XRMIMIC_CLOCK=step steps it per frame).
     /// `luid`: the graphics adapter the app renders on (low, high part).
-    pub fn start(target: FrameTarget, luid: (u32, i32), options: HeadsetOptions, now: i64) -> LocalHeadset {
+    pub fn start(target: FrameTarget, luid: (u32, i32), options: HeadsetOptions, app: &LastControl, now: i64) -> LocalHeadset {
         let shared = target;
-        shared.hands.store(options.hands, Ordering::SeqCst);
+        // Held until the new control is in it: a request between sessions
+        // reaches this one or is copied from the last.
+        let mut last = LAST.lock().unwrap();
+        let mut app = app.lock().unwrap();
+        let before = app.clone();
+        shared.hands.store(before.as_ref().map_or(options.hands, |b| b.hands()), Ordering::SeqCst);
         shared.depth_flip.store(options.depth_flip, Ordering::Relaxed);
         shared.depth_flip_auto.store(options.depth_flip_auto, Ordering::Relaxed);
         *shared.app_name.lock().unwrap() = options.app_name;
@@ -283,20 +328,41 @@ impl LocalHeadset {
         // A script (XRMIMIC_SCRIPT) holds the first session's frames from its
         // very first one, so a replay starts on the same frame every time.
         let scripted = crate::script::claim_first_session();
-        shared.stepped.store(stepped || scripted, Ordering::Relaxed);
-        if scripted {
+        let stepped = stepped || scripted || before.as_ref().is_some_and(|b| b.stepped());
+        shared.stepped.store(stepped, Ordering::Relaxed);
+        if scripted || before.as_ref().is_some_and(|b| b.shared.gate.status().0) {
             shared.gate.set_paused(true);
         }
-        if stepped || scripted {
+        if stepped {
             xlog!("frame-stepped clock: frames do not wait, the user moves one period per frame");
         }
         let device = device();
-        let sim = Arc::new(Mutex::new(SimState::new(&device)));
+        let mut user = SimState::new(&device);
+        if let Some(b) = &before {
+            // What the control API holds: inputs, and the keys and mouse.
+            *shared.control_input.lock().unwrap() = *b.shared.control_input.lock().unwrap();
+            // (A session still running keeps its own keys and mouse.)
+            if b.shared.stop.load(Ordering::SeqCst) {
+                *shared.control_scene.lock().unwrap() = std::mem::take(&mut *b.shared.control_scene.lock().unwrap());
+            }
+            let eye_height_m = user.eye_height_m;
+            user = b.user();
+            // The device may be another one since.
+            user.head_position.y += eye_height_m - user.eye_height_m;
+            user.eye_height_m = eye_height_m;
+            if user.session_limit == SessionLimit::LossPending {
+                user.session_limit = SessionLimit::Focused; // that was the last session's end
+            }
+        }
+        let sim = Arc::new(Mutex::new(user));
+        let control = Arc::new(LocalControl { sim: sim.clone(), shared: shared.clone() });
+        *app = Some(control.clone());
+        *last = Some(control.clone());
+        drop((app, last));
         let driver = Arc::new(crate::simthread::Driver::new(&sim));
         let user_thread = crate::simthread::spawn(sim.clone(), shared.clone(), driver.clone());
         let window = crate::ui::Window::spawn(luid, sim.clone(), shared.clone());
         let hz = std::env::var("XRMIMIC_REFRESH").ok().and_then(|s| s.parse().ok()).unwrap_or(device.default_refresh);
-        let control = Arc::new(LocalControl { sim: sim.clone(), shared: shared.clone() });
         LocalHeadset {
             shared,
             sim,
@@ -304,7 +370,7 @@ impl LocalHeadset {
             window: Some(window),
             user_thread,
             clock: FrameClock::new(hz, now),
-            was_stepped: stepped || scripted,
+            was_stepped: stepped,
             control,
         }
     }
@@ -312,20 +378,7 @@ impl LocalHeadset {
 
 impl Headset for LocalHeadset {
     fn user(&self) -> SimState {
-        // The eyes at the device's IPD now (with xrmimic-server the app's
-        // process locates the views, so eye_poses may not run here).
-        let ipd = device().ipd;
-        let mut sim = self.sim.lock().unwrap();
-        sim.ipd = ipd;
-        sim.clone()
-    }
-
-    fn eye_poses(&self) -> [Pose; 2] {
-        // IPD follows the Device tab at once; the window draws with it too.
-        let ipd = device().ipd;
-        let mut sim = self.sim.lock().unwrap();
-        sim.ipd = ipd;
-        [sim.eye_pose(0), sim.eye_pose(1)]
+        self.control.user()
     }
 
     fn hands(&self) -> bool {
@@ -443,7 +496,7 @@ impl Headset for LocalHeadset {
 }
 
 /// The control API's view of a [`LocalHeadset`].
-struct LocalControl {
+pub struct LocalControl {
     sim: Arc<Mutex<SimState>>,
     shared: Arc<Shared>,
 }
@@ -471,8 +524,7 @@ fn wait_picture(asked: Receiver<Picture>, timeout: Duration, what: &str) -> Pict
 
 impl HeadsetControl for LocalControl {
     fn user(&self) -> SimState {
-        // The eyes at the device's IPD now (with xrmimic-server the app's
-        // process locates the views, so eye_poses may not run here).
+        // The eyes at the device's IPD now.
         let ipd = device().ipd;
         let mut sim = self.sim.lock().unwrap();
         sim.ipd = ipd;
@@ -505,6 +557,14 @@ impl HeadsetControl for LocalControl {
 
     fn set_present(&self, on: bool) {
         self.sim.lock().unwrap().user_present = on;
+    }
+
+    fn limit_session(&self, limit: SessionLimit) {
+        self.sim.lock().unwrap().session_limit = limit;
+    }
+
+    fn recenter(&self, stage: bool) {
+        self.sim.lock().unwrap().recenter(stage);
     }
 
     fn held_by_control(&self, hand: usize) -> ControllerInput {

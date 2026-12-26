@@ -64,6 +64,7 @@ pub unsafe extern "system" fn d3d11_requirements(
     req: *mut xr::GraphicsRequirementsD3D11KHR,
 ) -> xr::Result {
     crate::traced!("xrGetD3D11GraphicsRequirementsKHR", [instance, system, req], || {
+        crate::needs!(req);
         if let Some(e) = crate::api::check_requirements(instance, system) {
             return e;
         }
@@ -84,6 +85,7 @@ pub unsafe extern "system" fn d3d12_requirements(
     req: *mut xr::GraphicsRequirementsD3D12KHR,
 ) -> xr::Result {
     crate::traced!("xrGetD3D12GraphicsRequirementsKHR", [instance, system, req], || {
+        crate::needs!(req);
         if let Some(e) = crate::api::check_requirements(instance, system) {
             return e;
         }
@@ -103,6 +105,7 @@ pub unsafe extern "system" fn qpc_to_time(
     out: *mut xr::Time,
 ) -> xr::Result {
     crate::traced!("xrConvertWin32PerformanceCounterToTimeKHR", [_instance, counter, out], || {
+        crate::needs!(counter, out);
         *out = xr::Time::from_nanos(time::ticks_to_ns(*counter, time::qpc_frequency()));
         xr::Result::SUCCESS
     })
@@ -110,6 +113,7 @@ pub unsafe extern "system" fn qpc_to_time(
 
 pub unsafe extern "system" fn time_to_qpc(_instance: xr::Instance, t: xr::Time, out: *mut i64) -> xr::Result {
     crate::traced!("xrConvertTimeToWin32PerformanceCounterKHR", [_instance, t, out], || {
+        crate::needs!(out);
         if t.as_nanos() <= 0 {
             return xr::Result::ERROR_TIME_INVALID;
         }

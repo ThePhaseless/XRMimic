@@ -212,7 +212,7 @@ fn session() -> SessionGfx {
             max_resource_size: u64::MAX,
         }
     });
-    GLOBALS.lock().unwrap().gipa = Some(gipa);
+    let _gipa = test_gipa(gipa);
     let binding = xr::GraphicsBindingVulkanKHR {
         ty: xr::GraphicsBindingVulkanKHR::TYPE,
         next: std::ptr::null(),

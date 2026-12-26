@@ -19,13 +19,13 @@ use crate::gfx::Slot;
 use crate::glass::{self, host};
 use crate::passthrough::Passthrough;
 use crate::sceneinput::{self, Action, Scene};
-use crate::shared::{Picture, Shared};
+use crate::shared::{Mutex, Picture, Shared};
 use crate::xlog;
 use compushady::utils::window::{App, Event, EventKind, Key as K, MouseButton, Theme, WindowDesc, WindowId};
 use compushady::Device;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xrmimic_core::sim::{SimState, LEFT, RIGHT};
 

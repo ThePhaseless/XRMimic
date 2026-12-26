@@ -336,6 +336,7 @@ pub unsafe extern "system" fn requirements(
     req: *mut xr::GraphicsRequirementsOpenGLKHR,
 ) -> xr::Result {
     crate::traced!("xrGetOpenGLGraphicsRequirementsKHR", [instance, system, req], || {
+        crate::needs!(req);
         if let Some(e) = crate::api::check_requirements(instance, system) {
             return e;
         }

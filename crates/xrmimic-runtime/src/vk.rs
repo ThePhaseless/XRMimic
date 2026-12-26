@@ -6,13 +6,13 @@
 //! crate::vkd3d takes the frames on to the D3D11 hub.
 #![cfg_attr(windows, allow(dead_code))]
 
-use crate::shared::Shared;
+use crate::shared::{Mutex, Shared};
 use crate::xlog;
 use ash::vk;
 use ash::vk::Handle as _;
 use openxr_sys as xr;
 use std::ffi::{c_void, CStr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 // The frame hub: frames into exportable images for the headset window.
 #[cfg(target_os = "linux")]
@@ -260,6 +260,16 @@ struct Globals {
 static GLOBALS: Mutex<Globals> =
     Mutex::new(Globals { gipa: None, instance: vk::Instance::null(), device: vk::Device::null(), timeline: false });
 
+/// Tests: sessions made while the guard lives go through `f` (every test of
+/// this process shares GLOBALS).
+#[cfg(all(test, target_os = "linux"))]
+pub fn test_gipa(f: vk::PFN_vkGetInstanceProcAddr) -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    GLOBALS.lock().unwrap().gipa = Some(f);
+    one
+}
+
 /// `device` came from xrCreateVulkanDeviceKHR with timeline semaphores asked
 /// for. It has them only if the app's vkCreateDevice used the create info
 /// (Unity's may not): crate::vkd3d looks for the extensions too.
@@ -310,6 +320,7 @@ unsafe extern "system" fn timespec_to_time(
     out: *mut xr::Time,
 ) -> xr::Result {
     crate::traced!("xrConvertTimespecTimeToTimeKHR", [_instance], || {
+        crate::needs!(ts, out);
         let ts = &*ts;
         *out = xr::Time::from_nanos(ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64);
         xr::Result::SUCCESS
@@ -323,6 +334,7 @@ unsafe extern "system" fn time_to_timespec(
     out: *mut libc::timespec,
 ) -> xr::Result {
     crate::traced!("xrConvertTimeToTimespecTimeKHR", [_instance, t], || {
+        crate::needs!(out);
         let ns = t.as_nanos();
         if ns <= 0 {
             return xr::Result::ERROR_TIME_INVALID;
@@ -339,11 +351,12 @@ unsafe extern "system" fn requirements(
     req: *mut xr::GraphicsRequirementsVulkanKHR,
 ) -> xr::Result {
     crate::traced!("xrGetVulkanGraphicsRequirements2KHR", [instance, system, req], || {
+        crate::needs!(req);
         if let Some(e) = crate::api::check_requirements(instance, system) {
             return e;
         }
         // XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR (v1) and ..._VULKAN2_KHR are one value.
-        if req.is_null() || (*req).ty != xr::StructureType::GRAPHICS_REQUIREMENTS_VULKAN_KHR {
+        if (*req).ty != xr::StructureType::GRAPHICS_REQUIREMENTS_VULKAN_KHR {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
         (*req).min_api_version_supported = xr::Version::new(1, 1, 0);
@@ -395,6 +408,7 @@ unsafe extern "system" fn create_instance(
     vk_result: *mut xr::platform::VkResult,
 ) -> xr::Result {
     crate::traced!("xrCreateVulkanInstanceKHR", [instance, info, out, vk_result], || {
+        crate::needs!(info, out, vk_result, (*info).vulkan_create_info);
         if let Some(e) = crate::api::check_system(instance, (*info).system_id) {
             return e;
         }
@@ -480,6 +494,7 @@ unsafe extern "system" fn graphics_device(
     out: *mut xr::platform::VkPhysicalDevice,
 ) -> xr::Result {
     crate::traced!("xrGetVulkanGraphicsDevice2KHR", [instance, info, out], || {
+        crate::needs!(info, out);
         if let Some(e) = crate::api::check_system(instance, (*info).system_id) {
             return e;
         }
@@ -529,6 +544,7 @@ unsafe extern "system" fn create_device(
     vk_result: *mut xr::platform::VkResult,
 ) -> xr::Result {
     crate::traced!("xrCreateVulkanDeviceKHR", [instance, info, out, vk_result], || {
+        crate::needs!(info, out, vk_result, (*info).vulkan_create_info);
         if let Some(e) = crate::api::check_system(instance, (*info).system_id) {
             return e;
         }
@@ -976,7 +992,7 @@ impl SessionGfx {
         };
         let ok = props.optimal_tiling_features.contains(want | vk::FormatFeatureFlags::TRANSFER_SRC);
         if !ok {
-            static LOGGED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+            static LOGGED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
             let mut l = LOGGED.lock().unwrap();
             if !l.contains(&format.as_raw()) {
                 l.push(format.as_raw());

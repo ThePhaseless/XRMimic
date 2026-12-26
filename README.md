@@ -197,7 +197,8 @@ attached, a subaction path the action has, and a focused session (otherwise
 **Play area** (bounded floor): the device has a play area, 2.5 x 2.5 m for
 the Quest and Reverb presets and 3.5 x 3 m for the room-scale Index and Vive
 (Device tab, "Play area"; `play_area_m=3x2.5`, `0` for none), centred on the
-STAGE origin (the floor where the session started). `xrGetReferenceSpaceBoundsRect`
+STAGE origin (the floor where the session started, or where
+`POST /v1/recenter {"stage": true}` moved it). `xrGetReferenceSpaceBoundsRect`
 reports it for STAGE (`XR_SPACE_BOUNDS_UNAVAILABLE` with none, and for other
 spaces); changing it while a session runs sends the app
 `XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING` for STAGE and the new
@@ -532,6 +533,55 @@ FOCUSED again. A session begun while the headset is off stops at VISIBLE. The
 session state follows presence whether or not the app enabled the extension;
 only the event needs it.
 
+### Session states, standby and recentering
+
+A session goes READY, then, once the app has ended its first frame,
+SYNCHRONIZED, VISIBLE and FOCUSED (that first frame has `shouldRender` false).
+With frames held (`/v1/clock {"paused": true}`, also over a VR restart or a
+standby) it stays READY until one is let through: `/v1/clock {"step": 1}`, or a
+script's `wait_state`, which does that itself.
+On the way out (`POST /v1/close`, `xrRequestExitSession`) it steps down
+through VISIBLE and SYNCHRONIZED to STOPPING, then IDLE and EXITING.
+
+`POST /v1/session {"limit": "..."}` (`session("...")` in a script) holds it
+back, as the headset's own menu or its sleep does, until `"FOCUSED"` lifts it:
+
+- `"VISIBLE"`: seen but without focus, the headset worn or not;
+- `"SYNCHRONIZED"`: the app's frames run with `shouldRender` false;
+- `"IDLE"`: standby. The session goes STOPPING, and IDLE when the app calls
+  `xrEndSession`; READY comes again when the limit is lifted. Until then the
+  app makes no frames, so `frames(n)` has none to wait for: use
+  `wait_state("IDLE")`;
+- `"LOSS_PENDING"`: the session is about to be lost, and stays so. A session
+  the app creates after it starts without a limit.
+
+A headset taken off and left to sleep is `presence(false)`, then
+`session("IDLE")`; `session("FOCUSED")` and `presence(true)` wake it.
+
+`POST /v1/recenter` (`recenter()`) does what a headset's recenter does: LOCAL
+and LOCAL_FLOOR start under the head, facing where it faces, and the app gets
+`XrEventDataReferenceSpaceChangePending` for them with the new origin in the
+old one. As on a headset the event comes first: a frame the app already waits
+for (with frames held, usually the next one) still shows the user from before
+the recenter, and the one after it shows the move, so use `frames(2)`. With
+`{"stage": true}` STAGE moves there too; the user's poses, which are in STAGE,
+then start over from its origin. Recordings keep the user's poses, not
+recenters or limits.
+
+An app may start VR again in the same process. The new session finds the user
+as the last one left them (head, controllers put down, held inputs, hands,
+presence, the limit, the recentered spaces) and paused frames still paused;
+between the two sessions the requests that change the user, and
+`POST /v1/clock {"paused": ...}`, work on what the next one will find. With
+`xrmimic-server` this holds for the sessions of one app process: each app has
+its own user, and between sessions the requests reach the user of the session
+that started last (409 once that app has gone).
+
+The poses an app locates are those of the frame whose display time it asks
+for, however late it asks; velocities are what moved between that frame and
+the one before it. `xrWaitFrame` waits until the app has begun the frame
+before, and `xrBeginFrame` without a wait is `XR_ERROR_CALL_ORDER_INVALID`.
+
 ### Dpad bindings, binding modifications and action set priorities
 
 `XR_KHR_binding_modification` reads an `XrBindingModificationsKHR` chained to
@@ -578,13 +628,14 @@ says when it takes effect. The settings are saved in `%LOCALAPPDATA%\XRMimic\dev
 the `runtime` folder there; `XRMIMIC_DEVICE_FILE` names another file) and also work
 on Linux as that file or
 `XRMIMIC_DEVICE=<preset>`. Size, refresh rate, name and controllers apply at the
-next Enter VR; IPD, field of view and the play area at once.
+next Enter VR; field of view and the play area at once, IPD with the next
+frame.
 
 **Extensions.** The list at the end of the tab (type to search it) sets which optional OpenXR
 extensions the runtime offers (the graphics binding and sandbox ones are always
 on): `XR_EXT_local_floor`, `XR_MSFT_unbounded_reference_space` (an
-`UNBOUNDED_MSFT` space with its origin where the head started, like LOCAL,
-and no bounds), the Quest 3 / Quest Pro / Reverb G2 controller
+`UNBOUNDED_MSFT` space with its origin where the head started, whatever is
+recentered, and no bounds), the Quest 3 / Quest Pro / Reverb G2 controller
 extensions, the cylinder, equirect and cube layer extensions (drawn), the
 depth layer extension (shown by the Depth view, used by Centre and
 Reproject), depth-tested layers, hand tracking and the hand profiles, the
@@ -778,10 +829,12 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 
 | Request | Does |
 | --- | --- |
-| `GET /v1/state` | the device (preset, name, eye size, refresh rates, eye height, field of view per eye, vendor id, the extensions offered); the newest session's state and the `states` it went through, frame number, app, interaction profile and bindings, `dpad` (each dpad binding's directions), `presence` (the headset is worn), the user (`present`, head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim, grip and palm poses, inputs, whether it is put down, the keyboard's `active_hand`), haptics (with the last 64 vibrations and stops), the clock, the `depth` (`upside_down`: read that way, `checked`: the window may turn it over), the `window` (its views, panel, tab, help, where the app's picture is) |
+| `GET /v1/state` | the device (preset, name, eye size, refresh rates, eye height, field of view per eye, vendor id, the extensions offered); the newest session's state, its `limit` and the `states` it went through (`last_session`: those of the last one that ended), frame number, app, interaction profile and bindings, `dpad` (each dpad binding's directions), `presence` (the headset is worn), the user (`present`, head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim, grip and palm poses, inputs, whether it is put down, the keyboard's `active_hand`), haptics (with the last 64 vibrations and stops), the clock, the `depth` (`upside_down`: read that way, `checked`: the window may turn it over), the `window` (its views, panel, tab, help, where the app's picture is) |
 | `POST /v1/head` `{"position": [x, y, z], "yaw": r, "pitch": r}` | move and turn the head (STAGE, metres, radians; any subset) |
 | `POST /v1/eyes` `{"yaw": r, "pitch": r}` | where the eyes look, relative to the head (radians, either or both; 0/0 is straight ahead; `XR_EXT_eye_gaze_interaction`) |
 | `POST /v1/presence` `{"present": false}` | take the headset off (`true`: put it back on); the session goes VISIBLE while it is off (`XR_EXT_user_presence`) |
+| `POST /v1/session` `{"limit": "IDLE"}` | the furthest the session may go: `VISIBLE`, `SYNCHRONIZED`, `IDLE` (standby), `LOSS_PENDING`; `FOCUSED` lifts it |
+| `POST /v1/recenter` `{"stage": false}` | LOCAL and LOCAL_FLOOR (with `stage`, STAGE too) start under the head; the app gets the event, then the first frame that shows it |
 | `POST /v1/controller/left` or `/right` `{"input": {...}, "replace": false, "put": {...}}` | hold inputs (`trigger`, `squeeze`, `thumbstick: [x, y]`, `button_lower` (A/X), `button_upper` (B/Y), `menu`, touches, `trackpad`, `curls: [5]`, `hand_hidden`), added to what is held unless `replace`; `put`: an aim pose `{"position": [...], "orientation": [x, y, z, w]}` to put the controller down at, `null` to give it back to the head |
 | `POST /v1/hands` `{"on": true}` | put the controllers down (tracked hands) or pick them up |
 | `POST /v1/device` `{"preset": "index"}` or `{"settings": "play_area_m=3x3"}` | change the device as the Device tab does |
@@ -789,9 +842,9 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 | `POST /v1/keys` `{"down": "w", "up": ["w"], "press": "h", "release_all": true, "drag": {"kind": "look", "dx": 40, "dy": 0}, "wheel": 1}` | the window's keyboard and mouse, as if typed on it: hold and let go of keys (W A S D Q E, Shift, Ctrl, arrows, I J K L, F G M 1 2 3, ...), press a toggle (H hands, P presence, R reset, Tab hands over, F9 record), a drag (`look`, `pan`, `hand`, `hand_turn`, in pixels) or wheel notches; answers with the keys held |
 | `POST /v1/active_hand` `{"hand": "left"}` | the hand the keyboard's controller keys drive |
 | `GET /v1/calls?name=xrEndFrame&since=0&limit=200` (or `POST`) | the app's OpenXR calls as the Calls tab lists them (sequence, time, arguments, result, per-frame or not); `last` is the newest sequence number |
-| `POST /v1/close` | close the headset window (the session goes STOPPING, then EXITING) |
-| `POST /v1/clock` `{"paused": true}`, `{"step": 10, "wait": true}`, `{"paused": false}` | hold frames back, let a number through (and wait until the app has ended them), resume |
-| `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=5000` | until the app has ended frame N and/or the session is in that state (408 on timeout) |
+| `POST /v1/close` | close the headset window (the session steps down to STOPPING, then IDLE and EXITING) |
+| `POST /v1/clock` `{"paused": true}`, `{"step": 10, "wait": true}`, `{"paused": false}` | hold frames back, let a number through (and wait until the app has ended them), resume; a new session needs one frame to get from READY to FOCUSED |
+| `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=5000` | until the app has ended frame N and/or the session is in that state (408 on timeout). A state asked for alone also counts when the session only passed through it since the request; with no session, `EXITING` does when the last one ended so. The wait lets no held frame through, and `FOCUSED` needs one |
 | `GET /v1/capture/eyes?format=png` (or `bmp`) | the eyes side by side, as the app drew them: of a frame that starts after the request, or, while frames are held back, of the last one the app ended |
 | `GET /v1/capture/window?format=png` | the headset window, drawn after the request |
 | `POST /v1/user` `{"head": [x, y, z], "yaw": r, "pitch": r, "eyes": [yaw, pitch], "present": true, "hands": false, "right": {"put": {...} or null, "input": {...}}}` | set the user exactly (any subset; what a recording's `set_user` lines do) |
@@ -871,6 +924,7 @@ so the same script on the same app sees the same frames every time.
 | Function | Does |
 | --- | --- |
 | `head(#{position: [x, y, z], yaw: r, pitch: r})`, `eyes(#{yaw, pitch})`, `presence(bool)` | the user, as the control API's `/v1/head`, `/v1/eyes`, `/v1/presence` |
+| `session("IDLE")`, `recenter()`, `recenter(#{stage: true})` | hold the session back (standby), recenter, as `/v1/session` and `/v1/recenter` |
 | `controller("right", #{trigger: 0.7, a: true})`, `release("right")` | hold inputs on a controller (added to what is held), let go of all |
 | `put("left", #{position: [x, y, z], orientation: [x, y, z, w]})`, `put("left", ())` | put a controller down at an aim pose, give it back to the head |
 | `hands(bool)`, `device("index")` | tracked hands on / off; a device preset (nothing if it is already that one) |
@@ -990,8 +1044,8 @@ touch; 4 axes, the stick's y pointing down); select and squeeze events from
 the trigger and grip; viewer, grip and target-ray poses; `visible-blurred`
 with no input sources while the headset is off; `hand-tracking` (granted by
 DevTools) with 25 joints and `generic-hand-select-grasp`; a device preset's
-controllers at the next session (the field of view and IPD at once); a new
-session after the headset closes; frame times that follow the stepped
+controllers at the next session (the field of view at once, IPD with the next
+frame); a new session after the headset closes; frame times that follow the stepped
 clock, so a script's eyes come out byte for byte the same on every run. What
 it does not: haptics (no `hapticActuators`, no `vibrationActuator`: XRMimic
 gets no vibration), the `layers` feature (not granted, even with the Blink and
@@ -1223,7 +1277,7 @@ node tools\smoke\smoke.mjs
 `tests/xrmimic_test.py` checks every feature from Python with nothing but the
 standard library: `ctypes` loads `xrmimic_runtime.dll` the way the OpenXR
 loader does, makes a D3D11 device through `d3d11.dll`, and renders with plain
-clears and texture uploads; `unittest` runs 37 tests (about a minute and a half), each
+clears and texture uploads; `unittest` runs 38 tests (about a minute and a half), each
 in its own process because XRMimic reads some settings once per process. They
 cover the API (extensions, properties, strings and paths, the session's states,
 reference spaces and STAGE bounds, swapchain formats and the errors a runtime

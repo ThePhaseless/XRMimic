@@ -4,6 +4,7 @@
 //!
 //!   XRMIMIC_SCRIPT=tests/scripts/probe_trigger.rhai cargo run --release -p xrmimic-runtime --example probe_client
 //!   ... -- frames 300     (quit after 300 frames; by default it runs until the headset closes)
+//!   PROBE_RESTARTS=1      (when it ends, start VR again in the same process, that many times)
 //!
 //! It talks to the runtime directly (no loader), like vk_client, through
 //! XR_KHR_vulkan_enable2, and enables what the device offers of:
@@ -58,7 +59,8 @@
 //! PROBE_NO_LAYER=<n>: from its n-th frame on it submits no layer.
 
 fn main() {
-    let code = unsafe { run() };
+    let restarts: u32 = std::env::var("PROBE_RESTARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let code = (0..=restarts).map(|_| unsafe { run() }).find(|code| *code != 0).unwrap_or(0);
     std::process::exit(code);
 }
 

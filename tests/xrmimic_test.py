@@ -512,6 +512,7 @@ class App:
         self.events = []
         self.state = 0
         self.session = None
+        self.display_time = 0
         self.d3d = None
         self.extensions = extensions
 
@@ -620,7 +621,10 @@ class App:
             time.sleep(0.005)
         raise RuntimeError(f'no {name} state (now {STATE_NAMES[self.state]})')
 
-    def locate(self, space, base, t=0):
+    def locate(self, space, base, t=None):
+        """`space` in `base` at time `t`; by default as of now (any time past the last frame's)."""
+        if t is None:
+            t = self.display_time + 10**9
         loc = SpaceLocation()
         check(self.f('xrLocateSpace')(space, base, c_int64(t), byref(loc)), 'xrLocateSpace')
         return loc
@@ -641,6 +645,7 @@ class App:
         returns the layers (structures, kept alive here), end."""
         fs = FrameState()
         check(self.f('xrWaitFrame')(self.session, None, byref(fs)), 'xrWaitFrame')
+        self.display_time = fs.predictedDisplayTime
         check(self.f('xrBeginFrame')(self.session, None), 'xrBeginFrame')
         vli = ViewLocateInfo(viewConfigurationType=2, displayTime=fs.predictedDisplayTime, space=self.local.value)
         vs = ViewState()
@@ -891,8 +896,10 @@ def s_api():
     bad = c_uint64()
     c.eq('malformed path refused', RESULT_NAME.get(app.f('xrStringToPath')(app.instance, c_char_p(b'no/leading/slash'), byref(bad))),
          'ERROR_PATH_FORMAT_INVALID')
-    # The session got to FOCUSED through its states.
+    # The session gets to FOCUSED through its states with its first frame.
     app.poll()
+    c.eq('no focus before a frame', STATE_NAMES[app.state], 'READY')
+    app.frame(lambda views, fs: [])
     c.eq('session states', [e[1] for e in app.events if e[0] == 'state'][:5], ['IDLE', 'READY', 'SYNCHRONIZED', 'VISIBLE', 'FOCUSED'])
     # Reference spaces.
     spaces = (c_int32 * 8)()
@@ -2232,6 +2239,7 @@ def s_palm_pose():
     c.eq('palm_ext refused without the extension', io.suggest([(a0, '/user/hand/left/input/palm_ext/pose')]),
          'ERROR_PATH_UNSUPPORTED')
     check(app.f('xrDestroyInstance')(app.instance))
+    app.instance = c_uint64(0)
     app.start()
     ctl = Control()
     io = InputApp(app)
@@ -2320,6 +2328,32 @@ def s_user_presence():
     c.ok('put on: present, then FOCUSED', ('presence', 1, True) in new and ('state', 'FOCUSED') in new, new)
     c.eq('xrSyncActions focused again', results[-1], 'SUCCESS')
     c.eq('bad body refused', ctl.post('/v1/presence', {'present': 'yes'})[0], 400)
+    app.stop()
+    return c
+
+
+@scenario
+def s_restart():
+    """VR started again in the same process (a new instance, device and session): the user is
+    as the first session left them, and can be changed in between; its states stay readable."""
+    c = Checks()
+    app = App()
+    app.start()
+    ctl = Control()
+    blank_frames(app, 5)
+    ctl.post('/v1/head', {'position': [1.0, 1.6, 0.0]})
+    app.stop()
+    _, state = ctl.get('/v1/state')
+    c.eq('no session', state['session'], None)
+    c.eq("the last session's states", state['last_session']['states'][-3:], ['STOPPING', 'IDLE', 'EXITING'])
+    c.eq('a late wait for its end', ctl.get('/v1/wait?state=EXITING&timeout_ms=0')[0], 200)
+    c.eq('the headset taken off in between', ctl.post('/v1/presence', {'present': False})[0], 200)
+    app = App()
+    app.start()
+    blank_frames(app, 5)
+    c.eq('second session: the headset is still off', STATE_NAMES[app.state], 'VISIBLE')
+    head = app.locate(app.space(SPACE_VIEW), app.stage).pose.position
+    c.near('the head where it was', head.x, 1.0, 0.01)
     app.stop()
     return c
 
@@ -2643,6 +2677,7 @@ TESTS = {
     'stepped_clock': ('stepped', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CLOCK': 'step', 'XRMIMIC_TEST_MOVE': '1'}, False),
     'palm_pose': ('palm_pose', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'user_presence': ('user_presence', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
+    'restart': ('restart', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'dpad': ('dpad', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'action_set_priority': ('action_set_priority', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'script_api': ('script_api', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
@@ -2782,7 +2817,7 @@ class DemoScriptTest(unittest.TestCase):
         code, r = run_demo_script(work, DEMO_SCRIPT)
         self.assertTrue(r.get('passed'), json.dumps(r, indent=1))
         self.assertEqual(r['checks'], 5)
-        self.assertEqual(r['frames'], 38, 'every frame the script stepped, and no other')
+        self.assertEqual(r['frames'], 39, 'the frame that brings FOCUSED, then every frame the script stepped, and no other')
         self.assertTrue(os.path.getsize(os.path.join(work, 'eyes.png')) > 1000)
         self.assertEqual(code, 0)
 

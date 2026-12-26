@@ -2,8 +2,23 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use xrmimic_core::math::Pose;
+
+/// A mutex that a panic does not poison: one thread's failure must not make
+/// every later call of the session fail. `lock()` never returns an error.
+#[derive(Default)]
+pub struct Mutex<T>(std::sync::Mutex<T>);
+
+impl<T> Mutex<T> {
+    pub const fn new(value: T) -> Mutex<T> {
+        Mutex(std::sync::Mutex::new(value))
+    }
+
+    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, T>> {
+        Ok(self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 /// How a layer's colours combine with what is under it.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -383,6 +398,21 @@ fn half_to_srgb(h: u16) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_does_not_poison_a_mutex() {
+        let m = Mutex::new(1);
+        let failed = std::thread::scope(|t| {
+            t.spawn(|| {
+                let mut held = m.lock().unwrap();
+                *held = 2;
+                panic!("while holding the lock");
+            })
+            .join()
+        });
+        assert!(failed.is_err());
+        assert_eq!(*m.lock().unwrap(), 2);
+    }
 
     #[test]
     fn a_picture_is_never_of_something_older_than_the_request() {

@@ -1109,8 +1109,8 @@ Godot 4, LÖVR (v2) and Unreal Engine (v1) can run against it.
   list (external memory and semaphores, dedicated allocation). Its device
   has no timeline semaphores, so the copies below are synchronised on the
   CPU instead of through the shared fence.
-- v2 with a device that lacks those extensions: Unity, when VR starts after
-  its renderer, answers `vkCreateDevice` with the device it already has. The
+- Either one with a device that lacks those extensions: Unity (v2), when VR
+  starts after its renderer, answers `vkCreateDevice` with the device it already has. The
   D3D11 textures cannot be imported there, so each frame is read back into
   memory and uploaded, with CPU waits. The log's `Vulkan session` line says
   which way is used.

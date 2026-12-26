@@ -282,8 +282,8 @@ pub unsafe fn session(next: *const std::ffi::c_void, shared: Arc<Shared>) -> Res
     // v2 app may hand back a device made without the runtime's extensions.
     let has = |name: &std::ffi::CStr| (vkg.instance.fp_v1_0().get_device_proc_addr)(d.handle(), name.as_ptr()).is_some();
     let can_import = has(c"vkGetMemoryWin32HandlePropertiesKHR");
-    // The runtime made the device (v2): it has timeline semaphores, and the
-    // D3D11 fence is imported as one. A v1 app's own device: CPU waits.
+    // A device the runtime made (v2) has timeline semaphores, and the D3D11
+    // fence is imported as one. The app's own (v1, Unity): CPU waits.
     let timeline = can_import
         && crate::vk::runtime_created(d.handle())
         && has(c"vkImportSemaphoreWin32HandleKHR")
@@ -496,7 +496,7 @@ impl Bridge {
             Ok(m) => m,
             Err(e) => {
                 d.destroy_image(image, None);
-                return Err(format!("the proxy's memory: {e:?}"));
+                return Err(format!("{}: {e:?}", if self.shared { "importing the texture" } else { "the proxy's memory" }));
             }
         };
         if let Err(e) = d.bind_image_memory(image, mem, 0) {

@@ -44,17 +44,26 @@ pub struct ControllerInput {
     pub trackpad: [f32; 2],
     pub trackpad_click: bool,
     pub trackpad_touch: bool,
+    /// The Index's forces, 0..1. None: the grip's as far as it is squeezed,
+    /// the pad's 1 while clicked.
+    pub squeeze_force: Option<f32>,
+    pub trackpad_force: Option<f32>,
     /// Tracked hands: each finger's curl (thumb .. little, 0..1). The pinch
     /// is the trigger and the grasp (a fist) the squeeze.
     pub curls: [f32; 5],
-    /// Tracked hands: this hand is out of view (not tracked).
+    /// This hand or controller is out of view: its poses are lost, a
+    /// controller's buttons still work.
     pub hand_hidden: bool,
+    /// This hand's controller is switched off: no poses, inputs or haptics,
+    /// and no interaction profile.
+    pub disconnected: bool,
 }
 
 impl ControllerInput {
     /// Combine two sources (keyboard and gamepad): the larger magnitude wins.
     pub fn merge(self, o: ControllerInput) -> ControllerInput {
         let pick = |a: f32, b: f32| if a.abs() >= b.abs() { a } else { b };
+        let force = |a: Option<f32>, b: Option<f32>| a.into_iter().chain(b).reduce(f32::max);
         ControllerInput {
             thumbstick: [pick(self.thumbstick[0], o.thumbstick[0]), pick(self.thumbstick[1], o.thumbstick[1])],
             trigger: self.trigger.max(o.trigger),
@@ -74,9 +83,17 @@ impl ControllerInput {
             trackpad: [pick(self.trackpad[0], o.trackpad[0]), pick(self.trackpad[1], o.trackpad[1])],
             trackpad_click: self.trackpad_click || o.trackpad_click,
             trackpad_touch: self.trackpad_touch || o.trackpad_touch || self.trackpad_click || o.trackpad_click,
+            squeeze_force: force(self.squeeze_force, o.squeeze_force),
+            trackpad_force: force(self.trackpad_force, o.trackpad_force),
             curls: [0, 1, 2, 3, 4].map(|i| self.curls[i].max(o.curls[i])),
             hand_hidden: self.hand_hidden || o.hand_hidden,
+            disconnected: self.disconnected || o.disconnected,
         }
+    }
+
+    /// How hard the trackpad is pressed.
+    pub fn pad_force(&self) -> f32 {
+        self.trackpad_force.unwrap_or(self.trackpad_click as u8 as f32)
     }
 
     /// The hand's shape when hands are tracked: the curls, closed further by
@@ -179,6 +196,9 @@ pub struct SimState {
     pub gaze_yaw: f32,
     #[cfg_attr(feature = "serde", serde(default))]
     pub gaze_pitch: f32,
+    /// The eyes are tracked (closed, or lost to the camera: not).
+    #[cfg_attr(feature = "serde", serde(default = "worn"))]
+    pub gaze_tracked: bool,
     /// The user wears the headset (XR_EXT_user_presence): taken off, the
     /// session loses focus until it is put back on.
     #[cfg_attr(feature = "serde", serde(default = "worn"))]
@@ -218,6 +238,7 @@ impl SimState {
             zoom_step: 0.25,
             gaze_yaw: 0.0,
             gaze_pitch: 0.0,
+            gaze_tracked: true,
             user_present: true,
             local: Origin::default(),
             stage: Origin::default(),

@@ -10,6 +10,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Mutex, MutexGuard};
 use xr::Handle as _;
 use xr::SessionState as S;
+use xrmimic_core::sim::ControllerInput;
 
 /// One test at a time: they share the runtime and the control API's newest
 /// session.
@@ -33,6 +34,9 @@ unsafe extern "system" fn instance_proc(_: vk::Instance, name: *const c_char) ->
     }
     device_proc(vk::Device::null(), name)
 }
+
+const HANDS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
+const TOUCH: &str = "/interaction_profiles/oculus/touch_controller";
 
 struct App {
     instance: xr::Instance,
@@ -210,6 +214,163 @@ impl App {
         }
     }
 
+    fn path(&self, s: &str) -> xr::Path {
+        let (s, mut out) = (CString::new(s).unwrap(), xr::Path::NULL);
+        assert_eq!(unsafe { crate::input::string_to_path(self.instance, s.as_ptr(), &mut out) }, xr::Result::SUCCESS);
+        out
+    }
+
+    fn try_set(&self, name: &str, localized: &str, priority: u32) -> Result<xr::ActionSet, xr::Result> {
+        let mut info: xr::ActionSetCreateInfo = unsafe { std::mem::zeroed() };
+        (info.ty, info.priority) = (xr::ActionSetCreateInfo::TYPE, priority);
+        crate::api::write_str(&mut info.action_set_name, name);
+        crate::api::write_str(&mut info.localized_action_set_name, localized);
+        let mut out = xr::ActionSet::NULL;
+        match unsafe { crate::input::create_action_set(self.instance, &info, &mut out) } {
+            xr::Result::SUCCESS => Ok(out),
+            e => Err(e),
+        }
+    }
+
+    fn set(&self, name: &str) -> xr::ActionSet {
+        self.try_set(name, name, 0).unwrap()
+    }
+
+    fn try_action(
+        &self,
+        set: xr::ActionSet,
+        name: &str,
+        localized: &str,
+        ty: xr::ActionType,
+        users: &[xr::Path],
+    ) -> Result<xr::Action, xr::Result> {
+        let mut info: xr::ActionCreateInfo = unsafe { std::mem::zeroed() };
+        info.ty = xr::ActionCreateInfo::TYPE;
+        info.action_type = ty;
+        (info.count_subaction_paths, info.subaction_paths) = (users.len() as u32, users.as_ptr());
+        crate::api::write_str(&mut info.action_name, name);
+        crate::api::write_str(&mut info.localized_action_name, localized);
+        let mut out = xr::Action::NULL;
+        match unsafe { crate::input::create_action(set, &info, &mut out) } {
+            xr::Result::SUCCESS => Ok(out),
+            e => Err(e),
+        }
+    }
+
+    /// An action read on either hand.
+    fn action(&self, set: xr::ActionSet, name: &str, ty: xr::ActionType) -> xr::Action {
+        self.try_action(set, name, name, ty, &HANDS.map(|h| self.path(h))).unwrap()
+    }
+
+    fn suggest(&self, profile: &str, bindings: &[(xr::Action, &str)]) -> xr::Result {
+        let list: Vec<_> =
+            bindings.iter().map(|(a, p)| xr::ActionSuggestedBinding { action: *a, binding: self.path(p) }).collect();
+        let info = xr::InteractionProfileSuggestedBinding {
+            ty: xr::InteractionProfileSuggestedBinding::TYPE,
+            next: std::ptr::null(),
+            interaction_profile: self.path(profile),
+            count_suggested_bindings: list.len() as u32,
+            suggested_bindings: list.as_ptr(),
+        };
+        unsafe { crate::input::suggest_bindings(self.instance, &info) }
+    }
+
+    fn attach(&self, sets: &[xr::ActionSet]) -> xr::Result {
+        let info = xr::SessionActionSetsAttachInfo {
+            ty: xr::SessionActionSetsAttachInfo::TYPE,
+            next: std::ptr::null(),
+            count_action_sets: sets.len() as u32,
+            action_sets: sets.as_ptr(),
+        };
+        unsafe { crate::input::attach_action_sets(self.session, &info) }
+    }
+
+    /// xrSyncActions with these sets active, each for a hand or for all (NULL).
+    fn sync(&self, active: &[(xr::ActionSet, xr::Path)]) -> xr::Result {
+        let list: Vec<_> =
+            active.iter().map(|(s, user)| xr::ActiveActionSet { action_set: *s, subaction_path: *user }).collect();
+        let info = xr::ActionsSyncInfo {
+            ty: xr::ActionsSyncInfo::TYPE,
+            next: std::ptr::null(),
+            count_active_action_sets: list.len() as u32,
+            active_action_sets: list.as_ptr(),
+        };
+        unsafe { crate::input::sync_actions(self.session, &info) }
+    }
+
+    fn float(&self, action: xr::Action, user: xr::Path) -> xr::ActionStateFloat {
+        let info = xr::ActionStateGetInfo {
+            ty: xr::ActionStateGetInfo::TYPE,
+            next: std::ptr::null(),
+            action,
+            subaction_path: user,
+        };
+        let mut out: xr::ActionStateFloat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { crate::input::action_state_float(self.session, &info, &mut out) }, xr::Result::SUCCESS);
+        out
+    }
+
+    fn pose_active(&self, action: xr::Action, user: xr::Path) -> bool {
+        let info = xr::ActionStateGetInfo {
+            ty: xr::ActionStateGetInfo::TYPE,
+            next: std::ptr::null(),
+            action,
+            subaction_path: user,
+        };
+        let mut out: xr::ActionStatePose = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { crate::input::action_state_pose(self.session, &info, &mut out) }, xr::Result::SUCCESS);
+        out.is_active.into()
+    }
+
+    fn action_space(&self, action: xr::Action, user: xr::Path) -> Result<xr::Space, xr::Result> {
+        let info = xr::ActionSpaceCreateInfo {
+            ty: xr::ActionSpaceCreateInfo::TYPE,
+            next: std::ptr::null(),
+            action,
+            subaction_path: user,
+            pose_in_action_space: xr::Posef::IDENTITY,
+        };
+        let mut out = xr::Space::NULL;
+        match unsafe { crate::input::create_action_space(self.session, &info, &mut out) } {
+            xr::Result::SUCCESS => Ok(out),
+            e => Err(e),
+        }
+    }
+
+    /// A hand's interaction profile ("" for none).
+    fn profile(&self, user: &str) -> String {
+        let mut out: xr::InteractionProfileState = unsafe { std::mem::zeroed() };
+        out.ty = xr::InteractionProfileState::TYPE;
+        let r = unsafe { crate::input::current_interaction_profile(self.session, self.path(user), &mut out) };
+        assert_eq!(r, xr::Result::SUCCESS);
+        crate::state::rt().path_str(out.interaction_profile.into_raw()).unwrap_or("").to_string()
+    }
+
+    /// How many of the events waiting say the interaction profile changed.
+    fn profile_changes(&self) -> usize {
+        let mut n = 0;
+        loop {
+            let mut buf: xr::EventDataBuffer = unsafe { std::mem::zeroed() };
+            if unsafe { crate::api::poll_event(self.instance, &mut buf) } != xr::Result::SUCCESS {
+                return n;
+            }
+            n += (buf.ty == xr::StructureType::EVENT_DATA_INTERACTION_PROFILE_CHANGED) as usize;
+        }
+    }
+
+    /// `space` has a pose in STAGE at the next frame.
+    fn located(&self, space: xr::Space) -> bool {
+        let stage = self.space(xr::ReferenceSpaceType::STAGE).unwrap();
+        let time = self.frame().predicted_display_time;
+        self.locate(space, stage, time).unwrap().0.location_flags != xr::SpaceLocationFlags::EMPTY
+    }
+
+    /// Pull the trigger of a hand (0: left) this far.
+    fn pull(&self, hand: usize, trigger: f32) {
+        let c = crate::control::current_control().unwrap();
+        c.hold_input(hand, ControllerInput { trigger, ..c.held_by_control(hand) });
+    }
+
     fn destroy_session(&mut self) {
         assert_eq!(unsafe { crate::api::destroy_session(self.session) }, xr::Result::SUCCESS);
         self.session = xr::Session::NULL;
@@ -314,79 +475,454 @@ fn closing_the_headset_in_standby_ends_the_session() {
 }
 
 #[test]
-fn a_pose_actions_space_needs_focus() {
-    use crate::input;
+fn action_spaces_are_lost_with_the_focus() {
     let app = App::new();
     app.run();
-    let path = |s: &str| {
-        let (s, mut out) = (CString::new(s).unwrap(), xr::Path::NULL);
-        assert_eq!(unsafe { input::string_to_path(app.instance, s.as_ptr(), &mut out) }, xr::Result::SUCCESS);
-        out
-    };
     let ok = |r: xr::Result| assert_eq!(r, xr::Result::SUCCESS);
-    unsafe {
-        let mut info: xr::ActionSetCreateInfo = std::mem::zeroed();
-        info.ty = xr::ActionSetCreateInfo::TYPE;
-        crate::api::write_str(&mut info.action_set_name, "set");
-        crate::api::write_str(&mut info.localized_action_set_name, "Set");
-        let mut set = xr::ActionSet::NULL;
-        ok(input::create_action_set(app.instance, &info, &mut set));
-        let mut info: xr::ActionCreateInfo = std::mem::zeroed();
-        info.ty = xr::ActionCreateInfo::TYPE;
-        crate::api::write_str(&mut info.action_name, "grip");
-        crate::api::write_str(&mut info.localized_action_name, "Grip");
-        info.action_type = xr::ActionType::POSE_INPUT;
-        let mut action = xr::Action::NULL;
-        ok(input::create_action(set, &info, &mut action));
-        let binding = xr::ActionSuggestedBinding { action, binding: path("/user/hand/left/input/grip/pose") };
-        ok(input::suggest_bindings(
-            app.instance,
-            &xr::InteractionProfileSuggestedBinding {
-                ty: xr::InteractionProfileSuggestedBinding::TYPE,
-                next: std::ptr::null(),
-                interaction_profile: path("/interaction_profiles/khr/simple_controller"),
-                count_suggested_bindings: 1,
-                suggested_bindings: &binding,
-            },
-        ));
-        ok(input::attach_action_sets(
-            app.session,
-            &xr::SessionActionSetsAttachInfo {
-                ty: xr::SessionActionSetsAttachInfo::TYPE,
-                next: std::ptr::null(),
-                count_action_sets: 1,
-                action_sets: &set,
-            },
-        ));
-        let active = xr::ActiveActionSet { action_set: set, subaction_path: xr::Path::NULL };
-        ok(input::sync_actions(
-            app.session,
-            &xr::ActionsSyncInfo {
-                ty: xr::ActionsSyncInfo::TYPE,
-                next: std::ptr::null(),
-                count_active_action_sets: 1,
-                active_action_sets: &active,
-            },
-        ));
-        let info = xr::ActionSpaceCreateInfo {
-            ty: xr::ActionSpaceCreateInfo::TYPE,
+    let set = app.set("set");
+    let grip = app.action(set, "grip", xr::ActionType::POSE_INPUT);
+    let grab = app.action(set, "grab", xr::ActionType::FLOAT_INPUT);
+    ok(app.suggest(TOUCH, &[(grip, "/user/hand/left/input/grip/pose"), (grab, "/user/hand/left/input/trigger/value")]));
+    ok(app.attach(&[set]));
+    let (left, all) = (app.path(HANDS[0]), xr::Path::NULL);
+    let space = app.action_space(grip, left).unwrap();
+    let stage = app.space(xr::ReferenceSpaceType::STAGE).unwrap();
+    let located = || {
+        let time = app.frame().predicted_display_time;
+        app.locate(space, stage, time).unwrap().0.location_flags != xr::SpaceLocationFlags::EMPTY
+    };
+    // The space, the pose action and the trigger.
+    let seen = || (located(), app.pose_active(grip, left), bool::from(app.float(grab, left).is_active));
+    assert_eq!(seen(), (false, false, false), "not synced yet");
+    ok(app.sync(&[(set, all)]));
+    assert_eq!(seen(), (true, true, true));
+    api("presence", json!({ "present": false }));
+    assert_eq!(app.states(), [S::VISIBLE]);
+    assert_eq!(seen(), (false, false, false), "at once");
+    assert_eq!(app.sync(&[(set, all)]), xr::Result::SESSION_NOT_FOCUSED);
+    api("presence", json!({ "present": true }));
+    assert_eq!(app.states(), [S::FOCUSED]);
+    assert_eq!(seen(), (false, false, false), "the last sync was unfocused");
+    ok(app.sync(&[(set, all)]));
+    assert_eq!(seen(), (true, true, true));
+}
+
+#[test]
+fn a_change_keeps_its_time_whoever_asks_when() {
+    let app = App::new();
+    app.run();
+    let ok = |r: xr::Result| assert_eq!(r, xr::Result::SUCCESS);
+    let set = app.set("set");
+    let grab = app.action(set, "grab", xr::ActionType::FLOAT_INPUT);
+    ok(app.suggest(TOUCH, &[(grab, "/user/hand/right/input/trigger/value")]));
+    ok(app.attach(&[set]));
+    crate::control::current_control().unwrap().set_stepped(true);
+    let all = xr::Path::NULL;
+    // A frame and its sync; when the frame started.
+    let sync = || {
+        let fs = app.frame();
+        ok(app.sync(&[(set, all)]));
+        fs.predicted_display_time.as_nanos() - fs.predicted_display_period.as_nanos()
+    };
+    let read = || {
+        let s = app.float(grab, app.path(HANDS[1]));
+        (s.current_state, bool::from(s.changed_since_last_sync), s.last_change_time.as_nanos())
+    };
+    let first = sync();
+    assert_eq!(read(), (0.0, false, first));
+    app.pull(1, 1.0);
+    assert_eq!(read(), (0.0, false, first), "until the next sync");
+    let pulled = sync();
+    // Not read at that sync, only at the one after.
+    sync();
+    assert_eq!(read(), (1.0, false, pulled), "the frame it was pulled in, on the stepped clock");
+    app.pull(1, 0.5);
+    let eased = sync();
+    assert_eq!([read(), read()], [(0.5, true, eased); 2]);
+}
+
+#[test]
+fn a_set_active_on_one_hand_leaves_the_other_alone() {
+    let app = App::new();
+    app.run();
+    let ok = |r: xr::Result| assert_eq!(r, xr::Result::SUCCESS);
+    let (play, menu) = (app.set("play"), app.try_set("menu", "menu", 1).unwrap());
+    let grab = app.action(play, "grab", xr::ActionType::FLOAT_INPUT);
+    let pick = app.action(menu, "pick", xr::ActionType::FLOAT_INPUT);
+    let grip = app.action(menu, "grip", xr::ActionType::POSE_INPUT);
+    let (l, r) = ("/user/hand/left/input/trigger/value", "/user/hand/right/input/trigger/value");
+    let poses = [(grip, "/user/hand/left/input/grip/pose"), (grip, "/user/hand/right/input/grip/pose")];
+    ok(app.suggest(TOUCH, &[&[(grab, l), (grab, r), (pick, l), (pick, r)], &poses[..]].concat()));
+    ok(app.attach(&[play, menu]));
+    app.pull(1, 1.0);
+    let hands = HANDS.map(|h| app.path(h));
+    ok(app.sync(&[(play, xr::Path::NULL), (menu, hands[0])]));
+    let active = |a| hands.map(|h| bool::from(app.float(a, h).is_active));
+    assert_eq!(active(pick), [true, false], "the menu: left only");
+    assert_eq!(hands.map(|h| app.pose_active(grip, h)), [true, false]);
+    assert_eq!(active(grab), [false, true], "the menu takes the left trigger only");
+    assert_eq!(app.float(pick, xr::Path::NULL).current_state, 0.0, "on either hand: the active one's");
+}
+
+#[test]
+fn mistakes_in_the_action_calls_are_errors() {
+    use xr::Result as R;
+    let app = App::new();
+    app.run();
+    let pose = xr::ActionType::POSE_INPUT;
+    let [left, right] = HANDS.map(|h| app.path(h));
+    let gone = xr::Path::from_raw(u64::MAX);
+
+    let set = app.set("play");
+    assert_eq!(app.try_set("", "Play", 0), Err(R::ERROR_NAME_INVALID));
+    assert_eq!(app.try_set("other", "", 0), Err(R::ERROR_LOCALIZED_NAME_INVALID));
+    assert_eq!(app.try_set("play", "Other", 0), Err(R::ERROR_NAME_DUPLICATED));
+    assert_eq!(app.try_set("other", "play", 0), Err(R::ERROR_LOCALIZED_NAME_DUPLICATED));
+    assert_eq!(app.try_set("Not A Path", "Other", 0), Err(R::ERROR_PATH_FORMAT_INVALID));
+    assert_eq!(app.try_set("two/levels", "Other", 0), Err(R::ERROR_PATH_FORMAT_INVALID));
+
+    let grip = app.action(set, "grip", pose);
+    let one = app.try_action(set, "one", "one", pose, &[left]).unwrap();
+    assert_eq!(app.try_action(set, "", "Other", pose, &[]), Err(R::ERROR_NAME_INVALID));
+    assert_eq!(app.try_action(set, "grip", "Other", pose, &[]), Err(R::ERROR_NAME_DUPLICATED));
+    assert_eq!(app.try_action(set, "other", "grip", pose, &[]), Err(R::ERROR_LOCALIZED_NAME_DUPLICATED));
+    assert_eq!(app.try_action(set, "other", "Other", pose, &[app.path("/user/foot")]), Err(R::ERROR_PATH_UNSUPPORTED));
+    assert_eq!(app.try_action(set, "other", "Other", pose, &[app.path("/user/eyes_ext")]), Err(R::ERROR_PATH_UNSUPPORTED));
+    assert_eq!(app.try_action(set, "other", "Other", pose, &[left, left]), Err(R::ERROR_PATH_UNSUPPORTED));
+    assert_eq!(app.try_action(set, "other", "Other", pose, &[gone]), Err(R::ERROR_PATH_INVALID));
+
+    let late = app.set("late");
+    // The same names in another set are fine.
+    let unattached = app.action(late, "grip", pose);
+    let name = |path| {
+        let info = xr::InputSourceLocalizedNameGetInfo {
+            ty: xr::InputSourceLocalizedNameGetInfo::TYPE,
+            next: std::ptr::null(),
+            source_path: path,
+            which_components: xr::InputSourceLocalizedNameFlags::USER_PATH,
+        };
+        unsafe { crate::input::input_source_name(app.session, &info, 0, &mut 0, std::ptr::null_mut()) }
+    };
+    let grip_path = "/user/hand/left/input/grip/pose";
+    assert_eq!(app.suggest(TOUCH, &[(grip, grip_path)]), R::SUCCESS);
+    assert_eq!(app.attach(&[]), R::ERROR_VALIDATION_FAILURE);
+    assert_eq!(app.attach(&[set, xr::ActionSet::from_raw(u64::MAX)]), R::ERROR_HANDLE_INVALID);
+    app.try_action(set, "still_open", "still_open", pose, &[]).expect("a refused attach attached nothing");
+    assert_eq!(name(app.path(grip_path)), R::ERROR_ACTIONSET_NOT_ATTACHED);
+    assert_eq!(app.attach(&[set]), R::SUCCESS);
+    assert_eq!(name(app.path(grip_path)), R::SUCCESS);
+    assert_eq!(name(gone), R::ERROR_PATH_INVALID);
+
+    assert_eq!(app.sync(&[(late, xr::Path::NULL)]), R::ERROR_ACTIONSET_NOT_ATTACHED);
+    assert_eq!(app.sync(&[(xr::ActionSet::from_raw(u64::MAX), xr::Path::NULL)]), R::ERROR_HANDLE_INVALID);
+    assert_eq!(app.sync(&[(set, app.path("/user/gamepad"))]), R::ERROR_PATH_UNSUPPORTED);
+    assert_eq!(app.action_space(one, right), Err(R::ERROR_PATH_UNSUPPORTED));
+    assert!(app.action_space(one, left).is_ok());
+
+    let bound = |action| {
+        let info = xr::BoundSourcesForActionEnumerateInfo {
+            ty: xr::BoundSourcesForActionEnumerateInfo::TYPE,
             next: std::ptr::null(),
             action,
-            subaction_path: xr::Path::NULL,
-            pose_in_action_space: xr::Posef::IDENTITY,
         };
-        let mut grip = xr::Space::NULL;
-        ok(input::create_action_space(app.session, &info, &mut grip));
-        let stage = app.space(xr::ReferenceSpaceType::STAGE).unwrap();
-        let tracked = || {
-            let time = app.frame().predicted_display_time;
-            app.locate(grip, stage, time).unwrap().0.location_flags != xr::SpaceLocationFlags::EMPTY
-        };
-        assert!(tracked());
-        api("presence", json!({ "present": false }));
-        assert_eq!(app.states(), [S::VISIBLE]);
-        assert!(!tracked(), "the space of a pose action without focus");
+        unsafe { crate::input::enumerate_bound_sources(app.session, &info, 0, &mut 0, std::ptr::null_mut()) }
+    };
+    assert_eq!(bound(grip), R::SUCCESS);
+    assert_eq!(bound(unattached), R::ERROR_ACTIONSET_NOT_ATTACHED);
+    assert_eq!(bound(xr::Action::from_raw(u64::MAX)), R::ERROR_HANDLE_INVALID);
+
+    let profile = |user| unsafe {
+        let mut out: xr::InteractionProfileState = std::mem::zeroed();
+        crate::input::current_interaction_profile(app.session, user, &mut out)
+    };
+    assert_eq!(profile(left), R::SUCCESS);
+    assert_eq!(profile(app.path("/user/treadmill")), R::SUCCESS, "none, but a top-level path");
+    assert_eq!(profile(app.path("/user/foot")), R::ERROR_PATH_UNSUPPORTED);
+    assert_eq!(profile(gone), R::ERROR_PATH_INVALID);
+}
+
+#[test]
+fn hand_trackers_go_with_their_session() {
+    use crate::handtrack::{create_hand_tracker, destroy_hand_tracker};
+    let mut app = App::with(xr::Version::new(1, 0, 0), &["XR_KHR_vulkan_enable2", "XR_EXT_hand_tracking"]);
+    let info = xr::HandTrackerCreateInfoEXT {
+        ty: xr::HandTrackerCreateInfoEXT::TYPE,
+        next: std::ptr::null(),
+        hand: xr::HandEXT::LEFT,
+        hand_joint_set: xr::HandJointSetEXT::DEFAULT,
+    };
+    let [mut a, mut b] = [xr::HandTrackerEXT::NULL; 2];
+    unsafe {
+        assert_eq!(create_hand_tracker(app.session, &info, &mut a), xr::Result::SUCCESS);
+        assert_eq!(create_hand_tracker(app.session, &info, &mut b), xr::Result::SUCCESS);
+        assert_eq!(destroy_hand_tracker(a), xr::Result::SUCCESS);
+        app.destroy_session();
+        assert_eq!(destroy_hand_tracker(b), xr::Result::ERROR_HANDLE_INVALID);
     }
+}
+
+#[test]
+fn a_path_the_profile_lacks_refuses_the_whole_suggestion() {
+    let mut app = App::new();
+    let set = app.set("set");
+    let a = app.action(set, "a", xr::ActionType::FLOAT_INPUT);
+    let index = "/interaction_profiles/valve/index_controller";
+    let touch = "/interaction_profiles/oculus/touch_controller";
+    let trigger = "/user/hand/left/input/trigger/value";
+    let refused = xr::Result::ERROR_PATH_UNSUPPORTED;
+    for (profile, bad) in [
+        (index, "/user/hand/right/input/trackpad/click"),
+        (touch, "/user/hand/right/input/squeeze/click"),
+        (touch, "/user/hand/right/input/trigger/click"),
+        (touch, "/user/hand/right/input/nonsense/click"),
+        (touch, "/user/hand/right/input/x/click"),
+        (touch, "/user/hand/right/input/palm_ext/pose"),
+        (touch, "/user/hand/right/input/thumbstick/dpad_up"),
+    ] {
+        assert_eq!(app.suggest(profile, &[(a, trigger), (a, bad)]), refused, "{profile} {bad}");
+    }
+    // Profiles of extensions this app did not enable.
+    assert_eq!(app.suggest("/interaction_profiles/meta/touch_controller_plus", &[(a, trigger)]), refused);
+    let gaze = "/user/eyes_ext/input/gaze_ext/pose";
+    assert_eq!(app.suggest("/interaction_profiles/ext/eye_gaze_interaction", &[(a, gaze)]), refused);
+    let suggested = |app: &App| crate::state::rt().instances[&app.instance.into_raw()].suggested.len();
+    assert_eq!(suggested(&app), 0, "nothing of a refused suggestion is kept");
+    assert_eq!(app.suggest(touch, &[(xr::Action::NULL, trigger)]), xr::Result::ERROR_HANDLE_INVALID);
+
+    let ok = xr::Result::SUCCESS;
+    // A path XRMimic does not simulate, and a parent.
+    let good = [(a, trigger), (a, "/user/hand/right/input/system/click"), (a, "/user/hand/left/input/squeeze")];
+    assert_eq!(app.suggest(touch, &good), ok);
+    assert_eq!(app.suggest("/interaction_profiles/htc/vive_cosmos_controller", &[(a, "/user/hand/left/input/shoulder/click")]), ok);
+    assert_eq!(app.suggest("/interaction_profiles/hp/mixed_reality_controller", &[(a, trigger)]), ok, "core in OpenXR 1.1");
+    assert_eq!(suggested(&app), 3);
+
+    assert_eq!(app.attach(&[set]), ok);
+    let attached = xr::Result::ERROR_ACTIONSETS_ALREADY_ATTACHED;
+    assert_eq!(app.suggest(touch, &good), attached);
+    app.destroy_session();
+    app.create_session();
+    assert_eq!(app.suggest(touch, &good), attached, "for good, not for that session");
+}
+
+/// A session on the stepped clock with a grip pose and a trigger on each
+/// hand, synced: (set, grip, grab, the grips' spaces).
+fn two_hands(app: &App) -> (xr::ActionSet, xr::Action, xr::Action, [xr::Space; 2]) {
+    app.run();
+    crate::control::current_control().unwrap().set_stepped(true);
+    let set = app.set("set");
+    let grip = app.action(set, "grip", xr::ActionType::POSE_INPUT);
+    let grab = app.action(set, "grab", xr::ActionType::FLOAT_INPUT);
+    let bindings = [
+        (grip, "/user/hand/left/input/grip/pose"),
+        (grip, "/user/hand/right/input/grip/pose"),
+        (grab, "/user/hand/left/input/trigger/value"),
+        (grab, "/user/hand/right/input/trigger/value"),
+    ];
+    assert_eq!(app.suggest(TOUCH, &bindings), xr::Result::SUCCESS);
+    assert_eq!(app.attach(&[set]), xr::Result::SUCCESS);
+    assert_eq!(app.sync(&[(set, xr::Path::NULL)]), xr::Result::SUCCESS);
+    (set, grip, grab, HANDS.map(|h| app.action_space(grip, app.path(h)).unwrap()))
+}
+
+#[test]
+fn a_hand_out_of_view_has_no_pose() {
+    let app = App::new();
+    let (set, grip, grab, spaces) = two_hands(&app);
+    let hands = HANDS.map(|h| app.path(h));
+    assert_eq!(spaces.map(|s| app.located(s)), [true, true]);
+    api("controller/left", json!({ "input": { "hand_hidden": true, "trigger": 1.0 } }));
+    assert_eq!(spaces.map(|s| app.located(s)), [false, true], "at once");
+    assert!(app.pose_active(grip, hands[0]), "until the next sync");
+    assert_eq!(app.sync(&[(set, xr::Path::NULL)]), xr::Result::SUCCESS);
+    assert_eq!(hands.map(|h| app.pose_active(grip, h)), [false, true]);
+    let trigger = app.float(grab, hands[0]);
+    assert_eq!((bool::from(trigger.is_active), trigger.current_state), (true, 1.0), "its buttons still work");
+}
+
+#[test]
+fn a_controller_switched_off_has_nothing_to_read_until_it_is_back() {
+    let app = App::new();
+    let (set, grip, grab, spaces) = two_hands(&app);
+    app.profile_changes();
+    // Each hand's trigger, pose, space and profile, and the events.
+    let seen = || {
+        assert_eq!(app.sync(&[(set, xr::Path::NULL)]), xr::Result::SUCCESS);
+        let of = |h: usize| {
+            let user = app.path(HANDS[h]);
+            let active = (bool::from(app.float(grab, user).is_active), app.pose_active(grip, user), app.located(spaces[h]));
+            (active, app.profile(HANDS[h]))
+        };
+        ([of(0), of(1)], app.profile_changes())
+    };
+    let on = || ((true, true, true), TOUCH.to_string());
+    let off = || ((false, false, false), String::new());
+    assert_eq!(seen(), ([on(), on()], 0));
+    api("controller/left", json!({ "input": { "disconnected": true } }));
+    assert!(!app.located(spaces[0]), "at once");
+    assert_eq!(seen(), ([off(), on()], 1));
+    assert_eq!(seen(), ([off(), on()], 0), "said once");
+    api("controller/left", json!({ "input": { "disconnected": false } }));
+    assert_eq!(seen(), ([on(), on()], 1));
+}
+
+#[test]
+fn a_vibration_ends_when_its_controller_is_switched_off() {
+    let app = App::new();
+    app.run();
+    crate::control::current_control().unwrap().set_stepped(true);
+    let ok = |r: xr::Result| assert_eq!(r, xr::Result::SUCCESS);
+    let set = app.set("set");
+    let buzz = app.action(set, "buzz", xr::ActionType::VIBRATION_OUTPUT);
+    ok(app.suggest(TOUCH, &[(buzz, "/user/hand/left/output/haptic")]));
+    ok(app.attach(&[set]));
+    let info = xr::HapticActionInfo {
+        ty: xr::HapticActionInfo::TYPE,
+        next: std::ptr::null(),
+        action: buzz,
+        subaction_path: xr::Path::NULL,
+    };
+    let endless = xr::HapticVibration {
+        ty: xr::HapticVibration::TYPE,
+        next: std::ptr::null(),
+        duration: xr::Duration::INFINITE,
+        frequency: 0.0,
+        amplitude: 0.5,
+    };
+    let send = || ok(unsafe { crate::input::apply_haptic(app.session, &info, &endless as *const _ as *const xr::HapticBaseHeader) });
+    let off = |on: bool| api("controller/left", json!({ "input": { "disconnected": on } }));
+    // Amplitude, vibrations and stops.
+    let left = || {
+        let h = api("state", json!({}))["session"]["haptics"][0].take();
+        (h["amplitude"].as_f64().unwrap(), h["count"].as_u64().unwrap(), h["stops"].as_u64().unwrap())
+    };
+    send();
+    assert_eq!(left(), (0.5, 1, 0));
+    off(true);
+    assert_eq!(left(), (0.0, 1, 0), "at once, and not the app's stop");
+    send();
+    assert_eq!(left(), (0.0, 1, 0), "the app has not synced since");
+    ok(app.sync(&[(set, xr::Path::NULL)]));
+    ok(unsafe { crate::input::stop_haptic(app.session, &info) });
+    off(false);
+    ok(app.sync(&[(set, xr::Path::NULL)]));
+    assert_eq!(left(), (0.0, 1, 0), "back, and still");
+    send();
+    assert_eq!(left(), (0.5, 2, 0));
+}
+
+#[test]
+fn a_controller_switched_off_has_no_dpad() {
+    let app = App::with(xr::Version::new(1, 0, 0), &["XR_KHR_vulkan_enable2", "XR_EXT_dpad_binding"]);
+    app.run();
+    crate::control::current_control().unwrap().set_stepped(true);
+    let set = app.set("set");
+    let up = app.action(set, "up", xr::ActionType::BOOLEAN_INPUT);
+    assert_eq!(app.suggest(TOUCH, &[(up, "/user/hand/right/input/thumbstick/dpad_up")]), xr::Result::SUCCESS);
+    assert_eq!(app.attach(&[set]), xr::Result::SUCCESS);
+    for off in [false, true] {
+        api("controller/right", json!({ "input": { "thumbstick": [0.0, 1.0], "disconnected": off } }));
+        assert_eq!(app.sync(&[(set, xr::Path::NULL)]), xr::Result::SUCCESS);
+        let dpad = api("state", json!({}))["session"]["dpad"].take();
+        assert_eq!(dpad[0]["up"] == true, !off, "{dpad}");
+    }
+}
+
+#[test]
+fn the_gaze_can_be_lost() {
+    let app = App::new();
+    app.run();
+    // (The default device does not offer it.)
+    let extension = crate::input::EYE_GAZE_EXT.to_string();
+    crate::state::rt().instances.get_mut(&app.instance.into_raw()).unwrap().extensions.push(extension);
+    let ok = |r: xr::Result| assert_eq!(r, xr::Result::SUCCESS);
+    let set = app.set("set");
+    let gaze = app.try_action(set, "gaze", "gaze", xr::ActionType::POSE_INPUT, &[]).unwrap();
+    ok(app.suggest("/interaction_profiles/ext/eye_gaze_interaction", &[(gaze, "/user/eyes_ext/input/gaze_ext/pose")]));
+    ok(app.attach(&[set]));
+    let all = xr::Path::NULL;
+    let space = app.action_space(gaze, all).unwrap();
+    // As a script says it, and as a recording does.
+    for (op, body, tracked) in [
+        ("eyes", json!({ "yaw": 0.1 }), true),
+        ("eyes", json!({ "tracked": false }), false),
+        ("user", json!({ "eyes_tracked": true }), true),
+        ("user", json!({ "eyes_tracked": false }), false),
+    ] {
+        api(op, body);
+        ok(app.sync(&[(set, all)]));
+        assert_eq!((app.pose_active(gaze, all), app.located(space)), (tracked, tracked));
+        assert_eq!(api("state", json!({}))["session"]["user"]["gaze"]["tracked"], tracked);
+    }
+    assert_eq!(call("eyes", &json!({ "tracked": "no" })).unwrap_err().status, 400);
+}
+
+#[test]
+fn haptics_play_on_the_stepped_clock() {
+    let app = App::new();
+    app.run();
+    let ok = |r: xr::Result| assert_eq!(r, xr::Result::SUCCESS);
+    let set = app.set("set");
+    let buzz = app.action(set, "buzz", xr::ActionType::VIBRATION_OUTPUT);
+    ok(app.suggest("/interaction_profiles/khr/simple_controller", &[(buzz, "/user/hand/left/output/haptic")]));
+    ok(app.attach(&[set]));
+    crate::control::current_control().unwrap().set_stepped(true);
+    let fs = app.frame();
+    let period = fs.predicted_display_period.as_nanos();
+    let sent = fs.predicted_display_time.as_nanos() - period;
+
+    let info = xr::HapticActionInfo {
+        ty: xr::HapticActionInfo::TYPE,
+        next: std::ptr::null(),
+        action: buzz,
+        subaction_path: xr::Path::NULL,
+    };
+    let pulse = xr::HapticVibration {
+        ty: xr::HapticVibration::TYPE,
+        next: std::ptr::null(),
+        duration: xr::Duration::from_nanos(period * 9 / 2),
+        frequency: 160.0,
+        amplitude: 0.8,
+    };
+    ok(unsafe { crate::input::apply_haptic(app.session, &info, &pulse as *const _ as *const xr::HapticBaseHeader) });
+    let left = || api("state", json!({}))["session"]["haptics"][0].clone();
+    std::thread::sleep(std::time::Duration::from_nanos(period as u64 * 5));
+    for frame in 0..5 {
+        assert!((left()["amplitude"].as_f64().unwrap() - 0.8).abs() < 1e-6, "{frame} frames later");
+        app.frame();
+    }
+    assert_eq!(left()["amplitude"], 0.0, "5 frames later");
+
+    ok(unsafe { crate::input::stop_haptic(app.session, &info) });
+    let h = left();
+    let last = json!([h["last"]["time_ns"], h["last"]["duration_ns"], h["last"]["played_ns"], h["count"], h["stops"]]);
+    assert_eq!(last, json!([sent, period * 9 / 2, period * 9 / 2, 1, 1]));
+    let events: Vec<_> = h["history"].as_array().unwrap().iter().map(|e| json!([e["seq"], e["time_ns"], e["stop"]])).collect();
+    assert_eq!(events, [json!([1, sent, null]), json!([2, sent + 5 * period, true])]);
+    // The log forgets, the counter does not.
+    for _ in 0..600 {
+        ok(unsafe { crate::input::stop_haptic(app.session, &info) });
+    }
+    let h = left();
+    assert_eq!((&h["stops"], &h["history"][511]["seq"]), (&json!(601), &json!(602)));
+}
+
+#[test]
+fn events_carry_the_stepped_clocks_time() {
+    let app = App::new();
+    app.run();
+    crate::control::current_control().unwrap().set_stepped(true);
+    let fs = app.frame();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    api("presence", json!({ "present": false }));
+    let time = unsafe {
+        let mut buf: xr::EventDataBuffer = std::mem::zeroed();
+        while buf.ty != xr::StructureType::EVENT_DATA_SESSION_STATE_CHANGED {
+            assert_eq!(crate::api::poll_event(app.instance, &mut buf), xr::Result::SUCCESS);
+        }
+        (*(&buf as *const _ as *const xr::EventDataSessionStateChanged)).time
+    };
+    assert_eq!(time.as_nanos(), fs.predicted_display_time.as_nanos() - fs.predicted_display_period.as_nanos());
 }
 
 #[test]
@@ -637,7 +1173,9 @@ fn null_arrays_are_refused() {
     let bad = xr::Result::ERROR_VALIDATION_FAILURE;
     unsafe {
         let mut set = xr::ActionSet::NULL;
-        let set_info = info!(ActionSetCreateInfo {});
+        let mut set_info = info!(ActionSetCreateInfo {});
+        crate::api::write_str(&mut set_info.action_set_name, "set");
+        crate::api::write_str(&mut set_info.localized_action_set_name, "Set");
         assert_eq!(input::create_action_set(app.instance, &set_info, &mut set), xr::Result::SUCCESS);
         let info = info!(ActionCreateInfo { count_subaction_paths: 1 });
         let mut action = xr::Action::NULL;

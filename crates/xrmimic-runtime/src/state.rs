@@ -6,6 +6,7 @@ use openxr_sys as xr;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
+use xrmimic_core::bindings::Value;
 use xrmimic_core::dpad::{DpadOn, DpadParams, DpadState};
 use xrmimic_core::haptics::Vibration;
 use xrmimic_core::math::Pose;
@@ -72,6 +73,7 @@ pub struct SpaceData {
 pub struct ActionSetData {
     pub instance: u64,
     pub name: String,
+    pub localized: String,
     pub attached: bool,
     /// XrActionSetCreateInfo::priority: the higher set takes an input both bind.
     pub priority: u32,
@@ -80,8 +82,31 @@ pub struct ActionSetData {
 pub struct ActionData {
     pub set: u64,
     pub name: String,
+    pub localized: String,
     pub ty: xr::ActionType,
     pub subactions: Vec<u64>,
+}
+
+/// An input action's value for one subaction path, as of a sync.
+#[derive(Clone, Copy, Debug)]
+pub struct ActionState {
+    pub value: Value,
+    /// It differs from the sync before.
+    pub changed: bool,
+    /// When it last changed (XrTime).
+    pub time: i64,
+}
+
+/// What the last xrSyncActions saw, and worked out from it.
+#[derive(Default)]
+pub struct Snapshot {
+    pub controllers: [ControllerInput; 2],
+    pub gaze_tracked: bool,
+    /// The input actions active since that sync: (action, subaction path or 0).
+    pub states: HashMap<(u64, u64), ActionState>,
+    /// The controllers switched off when the interaction profile was last
+    /// looked at (crate::input::refresh_profile, also between syncs).
+    pub off: [bool; 2],
 }
 
 pub struct SessionData {
@@ -111,17 +136,15 @@ pub struct SessionData {
     pub profile: u64,
     /// Whether `profile` was chosen for tracked hands.
     pub hands: bool,
-    pub snapshot: [ControllerInput; 2],
-    pub previous: [ControllerInput; 2],
-    pub sync_time: i64,
-    pub active_sets: Vec<u64>,
-    pub change_times: HashMap<(u64, u64), i64>,
+    pub snapshot: Snapshot,
+    /// The last sync's active action sets, each for one top-level user path
+    /// or all (0). None if the session was not focused.
+    pub active_sets: Vec<(u64, u64)>,
     /// Bindings (action, binding path) a higher-priority active action set
     /// took from this sync on: as if they did not exist.
     pub suppressed: HashSet<(u64, u64)>,
-    /// XR_EXT_dpad_binding: each dpad read now and at the sync before.
+    /// XR_EXT_dpad_binding: each dpad read at the last sync.
     pub dpad: HashMap<DpadKey, DpadState>,
-    pub dpad_prev: HashMap<DpadKey, DpadState>,
     /// XR_EXT_user_presence: whether the user wore the headset when last
     /// looked at (None while the session is not running).
     pub presence: Option<bool>,
@@ -192,6 +215,8 @@ pub struct Runtime {
     pub swapchains: HashMap<u64, SwapchainData>,
     pub action_sets: HashMap<u64, ActionSetData>,
     pub actions: HashMap<u64, ActionData>,
+    /// XR_EXT_hand_tracking: tracker -> (session, hand).
+    pub trackers: HashMap<u64, (u64, usize)>,
     paths: Vec<String>,
     path_ids: HashMap<String, u64>,
 }
@@ -205,6 +230,7 @@ static RUNTIME: LazyLock<Mutex<Runtime>> = LazyLock::new(|| {
         swapchains: HashMap::new(),
         action_sets: HashMap::new(),
         actions: HashMap::new(),
+        trackers: HashMap::new(),
         paths: Vec::new(),
         path_ids: HashMap::new(),
     })
@@ -280,9 +306,8 @@ impl Runtime {
         }
         s.state = state;
         s.headset.report_state(crate::control::state_name(state), s.running);
-        let instance = s.instance;
+        let (instance, time) = (s.instance, s.headset.now());
         crate::xlog!("session {session} -> {state:?}");
-        let time = crate::time::now_ns();
         self.push_event(instance, Event::SessionState { session, state, time });
     }
 
@@ -323,6 +348,7 @@ impl Runtime {
         // Our copies of the app's images end before the images go.
         s.gfx.finish();
         self.swapchains.retain(|_, s| s.session != session);
+        self.trackers.retain(|_, (s, _)| *s != session);
         let stop = s.headset.shutdown();
         Some(Box::new(move || {
             if let Some(stop) = stop {

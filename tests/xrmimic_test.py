@@ -23,7 +23,7 @@ configurations, blend modes, strings and paths, D3D11 requirements, the
 session lifecycle and its events, reference spaces (VIEW, LOCAL, STAGE,
 LOCAL_FLOOR) and STAGE bounds, swapchain formats and their errors, MSAA
 colour and depth, frame pacing, time conversion, actions (Touch bindings,
-state, poses, bound sources, names), haptics, the simulated head motion, a
+state, poses, bound sources, names, suggestions refused), haptics, the simulated head motion, a
 controller put down apart from the head, the Input tab, hands
 (XR_EXT_hand_tracking, XR_EXT_hand_interaction), device presets, a play-area
 change event, and in the window: the projection layer, quad (both eyes and
@@ -63,7 +63,8 @@ XR = dict(
     ERROR_PATH_FORMAT_INVALID=-21, ERROR_PATH_UNSUPPORTED=-22, ERROR_LAYER_INVALID=-23, ERROR_LAYER_LIMIT_EXCEEDED=-24,
     ERROR_SWAPCHAIN_RECT_INVALID=-25, ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED=-26, ERROR_TIME_INVALID=-30, ERROR_POSE_INVALID=-39,
     ERROR_ACTION_TYPE_MISMATCH=-27, ERROR_SESSION_NOT_STOPPING=-29, ERROR_REFERENCE_SPACE_UNSUPPORTED=-31,
-    ERROR_CALL_ORDER_INVALID=-37, ERROR_ACTIONSET_NOT_ATTACHED=-46, ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED=-41,
+    ERROR_CALL_ORDER_INVALID=-37, ERROR_ACTIONSET_NOT_ATTACHED=-46, ERROR_ACTIONSETS_ALREADY_ATTACHED=-47,
+    ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED=-41,
 )
 RESULT_NAME = {v: k for k, v in XR.items()}
 
@@ -546,6 +547,7 @@ class App:
         r = self.f('xrCreateInstance')(byref(ci), byref(inst))
         if r == 0:
             self.instance = inst
+            self.enabled = set(extensions)
             self.funcs = {k: v for k, v in self.funcs.items() if k in ('xrCreateInstance',)}
         return r
 
@@ -1048,7 +1050,8 @@ class Actions:
             hand += [(self.trigger, f'/user/hand/{side}/input/pinch_ext/value'),
                      (self.squeeze, f'/user/hand/{side}/input/grasp_ext/value'),
                      (self.grip, f'/user/hand/{side}/input/grip/pose')]
-        suggest('/interaction_profiles/ext/hand_interaction_ext', hand)
+        if 'XR_EXT_hand_interaction' in app.enabled:
+            suggest('/interaction_profiles/ext/hand_interaction_ext', hand)
         sets = (c_uint64 * 1)(self.set.value)
         check(f('xrAttachSessionActionSets')(app.session, byref(SessionActionSetsAttachInfo(countActionSets=1, actionSets=sets))))
 
@@ -1873,6 +1876,7 @@ def s_control():
     # The device: a preset; the play area changes, the app is told.
     st, d = ctl.post('/v1/device', {'preset': 'index'})
     c.ok('device preset', st == 200 and d['device'] == 'Valve Index', (st, d))
+    c.eq('the controllers wait for the next session', d.get('next_session'), ['controllers'])
     run(10)
     c.ok('play-area change event', any(e[0] == 'space_change' for e in app.events), app.events[-4:])
     st, d = ctl.post('/v1/device', {'settings': 'play_area_m=banana'})
@@ -2221,6 +2225,28 @@ def blank_frames(app, n, each=None):
         paint_eyes(app, eyes, [RED, GREEN])
         return [app.projection(eyes, views)]
     app.run(render, frames=n)
+
+
+@scenario
+def s_binding_paths():
+    """Suggested bindings are checked against the profile's paths: one it lacks refuses
+    the whole suggestion; none are taken once the action sets are attached."""
+    c = Checks()
+    app = App()
+    app.start()
+    io = InputApp(app)
+    aset = io.set('game')
+    fire, press = io.action(aset, 'fire', FLOAT_INPUT), io.action(aset, 'press', BOOLEAN_INPUT)
+    trigger = (fire, '/user/hand/right/input/trigger/value')
+    c.eq('an Index trackpad has no click', io.suggest([trigger, (press, '/user/hand/right/input/trackpad/click')],
+                                                      '/interaction_profiles/valve/index_controller'), 'ERROR_PATH_UNSUPPORTED')
+    c.eq('a Touch trigger accepted', io.suggest([trigger]), 'SUCCESS')
+    io.attach(aset)
+    c.eq('refused after the attach', io.suggest([trigger]), 'ERROR_ACTIONSETS_ALREADY_ATTACHED')
+    blank_frames(app, 5, lambda: io.sync(aset))
+    c.eq('the accepted binding is active', io.state(fire, FLOAT_INPUT), (True, 0.0))
+    app.stop()
+    return c
 
 
 @scenario
@@ -2675,6 +2701,7 @@ TESTS = {
     'eye_gaze': ('eye_gaze', {'XRMIMIC_DEVICE': 'questpro', 'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'control_token': ('control_token', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CONTROL_TOKEN': 's3cret'}, False),
     'stepped_clock': ('stepped', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CLOCK': 'step', 'XRMIMIC_TEST_MOVE': '1'}, False),
+    'binding_paths': ('binding_paths', {}, False),
     'palm_pose': ('palm_pose', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'user_presence': ('user_presence', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'restart': ('restart', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),

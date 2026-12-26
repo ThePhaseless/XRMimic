@@ -330,7 +330,7 @@ pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::E
             let sd = rt.sessions.get_mut(&s).unwrap();
             if sd.stage_bounds != play_area {
                 sd.stage_bounds = play_area;
-                let (instance, time) = (sd.instance, crate::time::now_ns());
+                let (instance, time) = (sd.instance, sd.headset.now());
                 let space = xr::ReferenceSpaceType::STAGE;
                 rt.push_event(instance, Event::SpaceChanged { session: s, space, time, previous: Pose::IDENTITY });
             }
@@ -860,13 +860,9 @@ pub unsafe extern "system" fn create_session(
                 profile: 0,
                 hands: false,
                 snapshot: Default::default(),
-                previous: Default::default(),
-                sync_time: now,
                 active_sets: Vec::new(),
-                change_times: HashMap::new(),
                 suppressed: Default::default(),
                 dpad: HashMap::new(),
-                dpad_prev: HashMap::new(),
                 presence: None,
                 stage_bounds: headset::device().play_area,
                 mask_fov: headset::device().left_fov,

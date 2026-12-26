@@ -156,7 +156,8 @@ pub struct RemoteHeadset {
     session: u64,
     target: FrameTarget,
     period_ns: i64,
-    stepped: bool,
+    /// When the last frame started.
+    wake: i64,
     gate: Arc<FrameGate>,
     ended: bool,
     /// The dpads last told to the server (the app reports them every sync).
@@ -181,12 +182,12 @@ impl RemoteHeadset {
             test_env: std::env::vars().filter(|(k, _)| k.starts_with("XRMIMIC_TEST_")).collect(),
         };
         match conn.call(&req)? {
-            Reply::Started { session, period_ns, stepped } => Ok(RemoteHeadset {
+            Reply::Started { session, period_ns } => Ok(RemoteHeadset {
                 conn,
                 session,
                 target,
                 period_ns,
-                stepped,
+                wake: crate::time::now_ns(),
                 gate: Arc::new(FrameGate::default()),
                 ended: false,
                 dpad: Mutex::default(),
@@ -221,10 +222,18 @@ impl Headset for RemoteHeadset {
         self.tell(Request::Profile { session: self.session, profile: profile.to_string(), bound });
     }
 
-    fn haptic(&self, hand: usize, vibration: Option<Vibration>, now: i64) -> bool {
-        match self.conn.call(&Request::Haptic { session: self.session, hand, vibration, now }) {
-            Ok(Reply::Haptic { was_playing }) => was_playing,
+    fn haptic(&self, hand: usize, vibration: Option<Vibration>) -> bool {
+        match self.conn.call(&Request::Haptic { session: self.session, hand, vibration }) {
+            Ok(Reply::Haptic { stopped }) => stopped,
             _ => false,
+        }
+    }
+
+    fn now(&self) -> i64 {
+        if self.stepped() {
+            self.wake
+        } else {
+            crate::time::now_ns()
         }
     }
 
@@ -234,7 +243,7 @@ impl Headset for RemoteHeadset {
     }
 
     fn next_wake(&mut self, last_wake: i64, now: i64, on_grid: bool) -> i64 {
-        match self.conn.call(&Request::WaitFrame { session: self.session, last_wake, now, on_grid }) {
+        self.wake = match self.conn.call(&Request::WaitFrame { session: self.session, last_wake, now, on_grid }) {
             Ok(Reply::Wake { wake, user }) => {
                 let (lock, cond) = &*self.conn.mirror;
                 lock.lock().unwrap().update(self.session, user);
@@ -242,7 +251,8 @@ impl Headset for RemoteHeadset {
                 wake
             }
             _ => (last_wake + self.period_ns).max(now),
-        }
+        };
+        self.wake
     }
 
     fn period_ns(&self) -> i64 {
@@ -250,7 +260,7 @@ impl Headset for RemoteHeadset {
     }
 
     fn stepped(&self) -> bool {
-        self.stepped
+        self.mirror().is_some_and(|m| m.stepped)
     }
 
     fn close_requested(&self) -> bool {
@@ -324,6 +334,7 @@ impl HeadsetControl for NoControl {
     }
     fn set_head(&self, _: Option<[f32; 3]>, _: Option<f32>, _: Option<f32>) {}
     fn set_gaze(&self, _: Option<f32>, _: Option<f32>) {}
+    fn set_gaze_tracked(&self, _: bool) {}
     fn set_present(&self, _: bool) {}
     fn limit_session(&self, _: SessionLimit) {}
     fn recenter(&self, _: bool) {}
@@ -336,10 +347,13 @@ impl HeadsetControl for NoControl {
     fn hands(&self) -> bool {
         false
     }
-    fn haptics(&self, _: i64) -> [HapticState; 2] {
+    fn now(&self) -> i64 {
+        crate::time::now_ns()
+    }
+    fn haptics(&self) -> [HapticState; 2] {
         [HapticState::default(); 2]
     }
-    fn haptic_log(&self) -> [Vec<Option<Vibration>>; 2] {
+    fn haptic_log(&self) -> [Vec<crate::shared::HapticEvent>; 2] {
         [Vec::new(), Vec::new()]
     }
     fn dpad(&self) -> Vec<(usize, &'static str, [bool; 5])> {
@@ -373,4 +387,33 @@ impl HeadsetControl for NoControl {
         false
     }
     fn request_close(&self) {}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A script may turn the stepped clock on and off in a running session.
+    #[test]
+    fn the_time_follows_the_servers_clock() {
+        let (sock, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Arc::new(Connection { requests: Mutex::new(Stream::new(sock)), mirror: Arc::default() });
+        let headset = RemoteHeadset {
+            conn: conn.clone(),
+            session: 1,
+            target: crate::headset::LocalHeadset::frame_target(),
+            period_ns: 10,
+            wake: 5,
+            gate: Arc::default(),
+            ended: false,
+            dpad: Mutex::default(),
+            fds: Mutex::default(),
+        };
+        for (seq, stepped) in [(1, false), (2, true), (3, false)] {
+            let user = SimState::new(&DeviceProfile::quest2());
+            let state = UserState { seq, user, hands: false, close_requested: false, depth_flip: false, stepped };
+            conn.mirror.0.lock().unwrap().update(1, state);
+            assert_eq!(headset.now() == 5, stepped);
+        }
+    }
 }

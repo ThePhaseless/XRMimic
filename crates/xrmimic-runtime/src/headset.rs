@@ -19,7 +19,7 @@
 //! every time and as fast as the app renders. The control API can hold
 //! frames back and hand them out one by one ([`FrameGate`]).
 
-use crate::shared::{Image, Mutex, Picture, Shared, WindowRequest, WindowState};
+use crate::shared::{HapticEvent, Image, Mutex, Picture, Shared, WindowRequest, WindowState};
 use crate::xlog;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
@@ -67,8 +67,12 @@ pub trait Headset: Send {
     /// The interaction profile the session reports and the app's bindings in
     /// it ((binding path, action name)), for the window's Input tab.
     fn report_profile(&self, profile: &str, bound: Vec<(String, String)>);
-    /// A vibration on a hand, or None to stop it. Returns whether one was playing.
-    fn haptic(&self, hand: usize, vibration: Option<Vibration>, now: i64) -> bool;
+    /// A vibration on a hand, or None to stop it. Returns whether that
+    /// stopped one still playing.
+    fn haptic(&self, hand: usize, vibration: Option<Vibration>) -> bool;
+    /// The session's time (ns): the start of the last frame on the
+    /// frame-stepped clock, else now.
+    fn now(&self) -> i64;
     /// Frames may be held back (the control API); xrWaitFrame passes this
     /// gate, outside the runtime lock, before [`Headset::next_wake`].
     fn frame_gate(&self) -> Arc<FrameGate>;
@@ -204,6 +208,8 @@ pub trait HeadsetControl: Send + Sync {
     fn set_head(&self, position: Option<[f32; 3]>, yaw: Option<f32>, pitch: Option<f32>);
     /// Where the eyes look, relative to the head (radians; None: leave).
     fn set_gaze(&self, yaw: Option<f32>, pitch: Option<f32>);
+    /// Lose the gaze, or find it again.
+    fn set_gaze_tracked(&self, on: bool);
     /// Put the headset on or take it off (XR_EXT_user_presence).
     fn set_present(&self, on: bool);
     /// The furthest the session may go (standby, a headset menu, a loss).
@@ -219,10 +225,12 @@ pub trait HeadsetControl: Send + Sync {
     /// Put the controllers down (tracked hands) or pick them up.
     fn set_hands(&self, on: bool);
     fn hands(&self) -> bool;
-    /// Each hand's haptics: (playing amplitude now, the last vibration, how many).
-    fn haptics(&self, now: i64) -> [xrmimic_core::haptics::HapticState; 2];
-    /// Each hand's haptics as they came, newest last (None: a stop).
-    fn haptic_log(&self) -> [Vec<Option<Vibration>>; 2];
+    /// The session's time (see [`Headset::now`]).
+    fn now(&self) -> i64;
+    /// Each hand's haptics: what plays, the last vibration, how many.
+    fn haptics(&self) -> [xrmimic_core::haptics::HapticState; 2];
+    /// Each hand's haptics as they came, newest last.
+    fn haptic_log(&self) -> [Vec<HapticEvent>; 2];
     /// The dpads the app read at its last sync: (hand, input, up/down/left/right/center).
     fn dpad(&self) -> Vec<(usize, &'static str, [bool; 5])>;
     /// The session's states so far, in order (kept after it ends).
@@ -329,6 +337,7 @@ impl LocalHeadset {
         // very first one, so a replay starts on the same frame every time.
         let scripted = crate::script::claim_first_session();
         let stepped = stepped || scripted || before.as_ref().is_some_and(|b| b.stepped());
+        shared.wake.store(now, Ordering::Relaxed);
         shared.stepped.store(stepped, Ordering::Relaxed);
         if scripted || before.as_ref().is_some_and(|b| b.shared.gate.status().0) {
             shared.gate.set_paused(true);
@@ -391,21 +400,32 @@ impl Headset for LocalHeadset {
         self.shared.attached.store(true, Ordering::SeqCst);
     }
 
-    fn haptic(&self, hand: usize, vibration: Option<Vibration>, now: i64) -> bool {
-        {
-            let mut log = self.shared.haptic_log.lock().unwrap();
-            if log[hand].len() >= crate::shared::HAPTIC_LOG {
-                log[hand].pop_front();
-            }
-            log[hand].push_back(vibration);
-        }
+    fn haptic(&self, hand: usize, vibration: Option<Vibration>) -> bool {
+        let at = self.shared.now();
         let mut state = self.shared.haptics.lock().unwrap();
-        let was_playing = state[hand].playing.is_some();
-        match vibration {
-            Some(v) => state[hand].apply(v, now),
-            None => state[hand].stop(now),
+        // Off, though the app may not know yet. (Looked at under the lock:
+        // `hold_input` sets it first, then ends what plays.)
+        if self.shared.control_input.lock().unwrap()[hand].disconnected {
+            return false;
         }
-        was_playing
+        let state = &mut state[hand];
+        let stopped = match vibration {
+            Some(v) => {
+                state.apply(v, at);
+                false
+            }
+            None => state.stop(at),
+        };
+        let log = &mut self.shared.haptic_log.lock().unwrap()[hand];
+        if log.len() >= crate::shared::HAPTIC_LOG {
+            log.pop_front();
+        }
+        log.push_back(HapticEvent { seq: state.count + state.stops, at, vibration });
+        stopped
+    }
+
+    fn now(&self) -> i64 {
+        self.shared.now()
     }
 
     fn frame_gate(&self) -> Arc<FrameGate> {
@@ -415,20 +435,21 @@ impl Headset for LocalHeadset {
     fn next_wake(&mut self, last_wake: i64, now: i64, on_grid: bool) -> i64 {
         let stepped = self.shared.stepped.load(Ordering::Relaxed);
         let was_stepped = std::mem::replace(&mut self.was_stepped, stepped);
-        if stepped {
-            // One period of the user's time per frame, whatever the wall clock says.
-            self.driver.step(&self.sim, &self.shared, self.clock.period_ns as f32 / 1e9);
-            return last_wake + self.clock.period_ns;
-        }
         // Back to real time after the stepped clock (a script handed it
         // back): its display times may have run ahead of the wall clock, so
         // pick up from now rather than wait for the wall clock to catch up.
-        let last_wake = if was_stepped { last_wake.min(now) } else { last_wake };
-        if on_grid {
-            self.clock.wake_after(last_wake, now)
+        let real = if was_stepped { last_wake.min(now) } else { last_wake };
+        let wake = if stepped {
+            // One period of the user's time per frame, whatever the wall clock says.
+            self.driver.step(&self.sim, &self.shared, self.clock.period_ns as f32 / 1e9);
+            last_wake + self.clock.period_ns
+        } else if on_grid {
+            self.clock.wake_after(real, now)
         } else {
-            self.clock.wake_free(last_wake, now)
-        }
+            self.clock.wake_free(real, now)
+        };
+        self.shared.wake.store(wake, Ordering::Relaxed);
+        wake
     }
 
     fn period_ns(&self) -> i64 {
@@ -555,6 +576,10 @@ impl HeadsetControl for LocalControl {
         self.sim.lock().unwrap().set_gaze(yaw, pitch);
     }
 
+    fn set_gaze_tracked(&self, on: bool) {
+        self.sim.lock().unwrap().gaze_tracked = on;
+    }
+
     fn set_present(&self, on: bool) {
         self.sim.lock().unwrap().user_present = on;
     }
@@ -573,6 +598,10 @@ impl HeadsetControl for LocalControl {
 
     fn hold_input(&self, hand: usize, input: ControllerInput) {
         self.shared.control_input.lock().unwrap()[hand] = input;
+        if input.disconnected {
+            let now = self.shared.now();
+            self.shared.haptics.lock().unwrap()[hand].end(now);
+        }
         // Values show at once even when the user is stepped per frame.
         if !self.shared.stepped.load(Ordering::Relaxed) {
             return;
@@ -594,11 +623,15 @@ impl HeadsetControl for LocalControl {
         self.shared.hands.load(Ordering::SeqCst)
     }
 
-    fn haptics(&self, _now: i64) -> [xrmimic_core::haptics::HapticState; 2] {
+    fn now(&self) -> i64 {
+        self.shared.now()
+    }
+
+    fn haptics(&self) -> [xrmimic_core::haptics::HapticState; 2] {
         *self.shared.haptics.lock().unwrap()
     }
 
-    fn haptic_log(&self) -> [Vec<Option<Vibration>>; 2] {
+    fn haptic_log(&self) -> [Vec<HapticEvent>; 2] {
         let log = self.shared.haptic_log.lock().unwrap();
         [log[0].iter().copied().collect(), log[1].iter().copied().collect()]
     }

@@ -141,7 +141,7 @@ unsafe fn run() -> i32 {
     use openxr_sys as xr;
     use std::ffi::{c_char, c_void};
     use xr::Handle as _;
-    use xrmimic_core::bindings::resolve;
+    use xrmimic_core::bindings::has_path;
     use xrmimic_core::device::{CONTROLLERS, HAND_PROFILES};
     use xrmimic_core::math::{depth_value, Pose, Quat, Vec3};
 
@@ -453,8 +453,7 @@ unsafe fn run() -> i32 {
     let gaze = eye_gaze.then(|| action(set, "gaze", T::POSE_INPUT, false));
     let select = menu_set.map(|s| action(s, "select", T::FLOAT_INPUT, true));
 
-    // Every profile gets the candidates it has (xrmimic_core::bindings
-    // resolves what each profile offers).
+    // Every profile gets the candidates it has (one it lacks refuses them all).
     let mut candidates: Vec<(xr::Action, &str)> = vec![
         (trigger, "input/trigger/value"),
         (trigger, "input/select/click"),
@@ -513,7 +512,7 @@ unsafe fn run() -> i32 {
                 if Some(*a) == select && side == "left" {
                     continue;
                 }
-                if resolve(profile, &p).is_some() {
+                if has_path(profile, &p, &on) {
                     list.push(xr::ActionSuggestedBinding { action: *a, binding: path(&p) });
                 }
             }

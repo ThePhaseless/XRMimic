@@ -747,7 +747,7 @@ impl Open {
                 (s.head_pose().position, [s.eye_pose(0), s.eye_pose(1)])
             };
             let amps = {
-                let now = crate::time::now_ns();
+                let now = shared.now();
                 let h = shared.haptics.lock().unwrap();
                 [h[LEFT].shown(now), h[RIGHT].shown(now)]
             };

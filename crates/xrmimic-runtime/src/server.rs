@@ -33,7 +33,7 @@ struct ServerSession {
     target: FrameTarget,
     gate: Arc<FrameGate>,
     control: Arc<dyn HeadsetControl>,
-    clock: (bool, i64),
+    period_ns: i64,
     info: Mutex<SessionInfo>,
     ended: AtomicBool,
     /// Handles taken from the app: (ring generation, its value) -> ours, kept
@@ -77,7 +77,7 @@ impl ControlledSession for ServerSession {
     }
 
     fn clock(&self) -> (bool, i64) {
-        (self.control.stepped(), self.clock.1)
+        (self.control.stepped(), self.period_ns)
     }
 }
 
@@ -103,6 +103,7 @@ fn user_state(s: &ServerSession) -> UserState {
         hands: h.hands(),
         close_requested: h.close_requested(),
         depth_flip: s.target.depth_flip.load(Ordering::Relaxed),
+        stepped: h.stepped(),
     }
 }
 
@@ -242,14 +243,14 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
                 depth_flip_auto,
             };
             let headset = LocalHeadset::start(target.clone(), luid, options, &client.last, crate::time::now_ns());
-            let clock = (headset.stepped(), headset.period_ns());
+            let period_ns = headset.period_ns();
             let s = Arc::new(ServerSession {
                 id,
                 gate: headset.frame_gate(),
                 control: headset.control(),
                 headset: Mutex::new(headset),
                 target,
-                clock,
+                period_ns,
                 info: Mutex::new(SessionInfo {
                     handle: id,
                     state: "IDLE".into(),
@@ -271,7 +272,7 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
             client.sessions.lock().unwrap().insert(id, s.clone());
             crate::control::register(id, s);
             xlog!("server: session {id} for {app_name:?}");
-            Reply::Started { session: id, period_ns: clock.1, stepped: clock.0 }
+            Reply::Started { session: id, period_ns }
         }
         Request::WaitFrame { session: id, last_wake, now, on_grid } => {
             let Some(s) = session(client, id) else { return no_session(id) };
@@ -324,10 +325,10 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
             i.bound = bound;
             Reply::Ok
         }
-        Request::Haptic { session: id, hand, vibration, now } => {
+        Request::Haptic { session: id, hand, vibration } => {
             let Some(s) = session(client, id) else { return no_session(id) };
-            let was_playing = s.headset.lock().unwrap().haptic(hand, vibration, now);
-            Reply::Haptic { was_playing }
+            let stopped = s.headset.lock().unwrap().haptic(hand, vibration);
+            Reply::Haptic { stopped }
         }
         Request::RequestClose { session: id } => {
             let Some(s) = session(client, id) else { return no_session(id) };

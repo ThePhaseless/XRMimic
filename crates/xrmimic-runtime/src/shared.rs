@@ -1,6 +1,6 @@
 //! State the runtime shares with the session's headset thread.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, LazyLock};
 use xrmimic_core::math::Pose;
@@ -173,6 +173,8 @@ pub struct Shared {
     /// The frame-stepped clock steps the simulated user per frame; its
     /// thread then leaves it alone (crate::headset).
     pub stepped: AtomicBool,
+    /// When the last frame started (ns): the time on the frame-stepped clock.
+    pub wake: AtomicI64,
     /// Frames held back or handed out by the control API (crate::headset).
     pub gate: Arc<crate::headset::FrameGate>,
     /// What the control API asked of the window: its views and interface.
@@ -184,9 +186,9 @@ pub struct Shared {
     /// The scene's keyboard and mouse as the control API holds and moves
     /// them (crate::sceneinput), added to the window's.
     pub control_scene: Mutex<crate::sceneinput::Scene>,
-    /// Each hand's haptics as they came, newest last (None: a stop), up to
-    /// [`HAPTIC_LOG`] of them.
-    pub haptic_log: Mutex<[std::collections::VecDeque<Option<xrmimic_core::haptics::Vibration>>; 2]>,
+    /// Each hand's haptics as they came, newest last, up to [`HAPTIC_LOG`]
+    /// of them.
+    pub haptic_log: Mutex<[std::collections::VecDeque<HapticEvent>; 2]>,
     /// The session's states, in the order it went through them.
     pub states: Mutex<Vec<String>>,
     /// The last frame's eyes and window picture, for captures while frames
@@ -211,6 +213,16 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// The session's time (ns): the start of the last frame on the
+    /// frame-stepped clock, else now.
+    pub fn now(&self) -> i64 {
+        if self.stepped.load(Ordering::Relaxed) {
+            self.wake.load(Ordering::Relaxed)
+        } else {
+            crate::time::now_ns()
+        }
+    }
+
     /// Frames may be held (a script runs, or the control API paused them):
     /// captures then ask for a frame that has already ended.
     pub fn may_hold(&self) -> bool {
@@ -244,7 +256,18 @@ impl Shared {
 }
 
 /// How many haptic events [`Shared::haptic_log`] keeps per hand.
-pub const HAPTIC_LOG: usize = 64;
+pub const HAPTIC_LOG: usize = 512;
+
+/// One vibration or stop the app sent a hand.
+#[derive(Clone, Copy, Debug)]
+pub struct HapticEvent {
+    /// 1 for the hand's first, one more for each after it.
+    pub seq: u64,
+    /// When it came ([`Shared::now`]).
+    pub at: i64,
+    /// None: a stop.
+    pub vibration: Option<xrmimic_core::haptics::Vibration>,
+}
 
 /// What the control API asks of the headset window (None: leave as it is).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

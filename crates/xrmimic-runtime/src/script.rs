@@ -263,6 +263,16 @@ fn err(msg: impl Into<String>) -> Box<EvalAltResult> {
     msg.into().into()
 }
 
+/// Change the device; what this session does not get goes in the report.
+fn set_device(ctx: &Rc<RefCell<Ctx>>, body: Value) -> R<()> {
+    let reply = api("device", body)?;
+    let waits: Vec<&str> = reply["next_session"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !waits.is_empty() {
+        log_line(ctx, format!("device: {} at the next session, not in this one", waits.join(" and ")));
+    }
+    Ok(())
+}
+
 fn api(op: &str, body: Value) -> R<Value> {
     control::call(op, &body).map_err(|e| err(format!("{op}: {}", e.message())))
 }
@@ -390,7 +400,7 @@ fn run(name: &str, source: Result<String, String>, base: Option<PathBuf>) -> Val
 }
 
 fn haptic_counts() -> [u64; 2] {
-    control::current_control().map(|c| c.haptics(crate::time::now_ns()).map(|h| h.count)).unwrap_or([0, 0])
+    control::current_control().map(|c| c.haptics().map(|h| h.count)).unwrap_or([0, 0])
 }
 
 /// Call the hooks for what changed since they were last called (and, for a
@@ -726,18 +736,20 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
         api(&format!("controller/{}", hand_name(hand)?), json!({ "put": put })).map(|_| ())
     });
     e.register_fn("hands", |on: bool| -> R<()> { api("hands", json!({ "on": on })).map(|_| ()) });
-    e.register_fn("device", |preset: &str| -> R<()> {
+    let c = ctx.clone();
+    e.register_fn("device", move |preset: &str| -> R<()> {
         // Settings lines, as the Device tab saves them.
         if preset.contains('=') {
-            return api("device", json!({ "settings": preset })).map(|_| ());
+            return set_device(&c, json!({ "settings": preset }));
         }
         // Already that device: leave its settings as they are.
         if crate::headset::device().preset.eq_ignore_ascii_case(preset) {
             return Ok(());
         }
-        api("device", json!({ "preset": preset })).map(|_| ())
+        set_device(&c, json!({ "preset": preset }))
     });
-    e.register_fn("device", |m: Map| -> R<()> { api("device", json!({ "settings": device_lines(&m) })).map(|_| ()) });
+    let c = ctx.clone();
+    e.register_fn("device", move |m: Map| -> R<()> { set_device(&c, json!({ "settings": device_lines(&m) })) });
 
     // ------------------------------------------------ the window's user and the window
     e.register_fn("key", |name: &str, down: bool| -> R<()> {

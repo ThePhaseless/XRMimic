@@ -547,8 +547,8 @@ impl Bridge {
 
     /// Copy this frame's images into their proxies on the app's queue and
     /// make the D3D11 context wait for it. Returns the value to signal once
-    /// the D3D11 side has read them.
-    pub fn copy(&mut self, sources: &[&EyeSource]) -> Option<u64> {
+    /// the D3D11 side has read them (None: nothing to copy).
+    pub fn copy(&mut self, sources: &[&EyeSource]) -> Result<Option<u64>, String> {
         let mut copies: Vec<VkCopy> = Vec::new();
         let mut textures: Vec<&ID3D11Texture2D> = Vec::new();
         for (c, s) in sources.iter().filter_map(|s| Some((s.vk?, s))) {
@@ -558,23 +558,16 @@ impl Bridge {
             }
         }
         if copies.is_empty() {
-            return None;
+            return Ok(None);
         }
-        match unsafe { self.record_and_submit(&copies, &textures) } {
-            Ok(v) => {
-                // v1: the copies are already done (waited for on the CPU).
-                if self.timeline() {
-                    unsafe {
-                        let _ = self.ctx4.Wait(&self.fence, v);
-                    }
-                }
-                Some(v + 1)
-            }
-            Err(e) => {
-                xlog!("Vulkan frame copy failed: {e:?}");
-                None
+        let v = unsafe { self.record_and_submit(&copies, &textures) }.map_err(|e| format!("Vulkan frame copy failed: {e:?}"))?;
+        // v1: the copies are already done (waited for on the CPU).
+        if self.timeline() {
+            unsafe {
+                let _ = self.ctx4.Wait(&self.fence, v);
             }
         }
+        Ok(Some(v + 1))
     }
 
     /// The D3D11 side has read the proxies (its copies are queued): signal it.

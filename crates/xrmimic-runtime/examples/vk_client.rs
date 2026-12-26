@@ -3,6 +3,8 @@
 //!
 //!   XRMIMIC_TEST_SNAPSHOT=<out.bmp> cargo run --release -p xrmimic-runtime --example vk_client
 //!   ... -- msaa       (4x MSAA eye swapchains, cleared to one colour each)
+//!   ... -- array      (one swapchain of two layers, an eye in each, as
+//!                      single-pass stereo has it)
 //!   ... -- depth      (D32_SFLOAT depth per eye; checks the window's depth view)
 //!   ... -- depth16    (the same with D16_UNORM)
 //!   ... -- depth32s8  (D32_SFLOAT_S8_UINT, the right eye with finite reversed Z
@@ -114,6 +116,7 @@ unsafe fn run() -> i32 {
     let d32s8 = args.iter().any(|a| a == "depth32s8");
     let d24 = args.iter().any(|a| a == "depth24");
     let format_list = args.iter().any(|a| a == "formatlist");
+    let array = !format_list && args.iter().any(|a| a == "array");
     let depth_mode = depth16 || d32s8 || d24 || args.iter().any(|a| a == "depth");
     // Linux: the picture comes from the control API; it is the window's (with
     // its layers) when the runtime opens one (a display, not hidden).
@@ -437,7 +440,7 @@ unsafe fn run() -> i32 {
         view_format_count: view_formats.len() as u32,
         view_formats: view_formats.as_ptr(),
     };
-    let make_swapchain = |format: vk::Format, w: u32, samples: u32, usage: xr::SwapchainUsageFlags, listed: bool| {
+    let make_swapchain = |format: vk::Format, w: u32, samples: u32, layers: u32, usage: xr::SwapchainUsageFlags, listed: bool| {
         let ci = xr::SwapchainCreateInfo {
             ty: xr::SwapchainCreateInfo::TYPE,
             next: if listed { &list as *const _ as *const c_void } else { std::ptr::null() },
@@ -448,7 +451,7 @@ unsafe fn run() -> i32 {
             width: w,
             height: w,
             face_count: 1,
-            array_size: 1,
+            array_size: layers,
             mip_count: 1,
         };
         let mut sc = xr::Swapchain::NULL;
@@ -463,14 +466,17 @@ unsafe fn run() -> i32 {
         (sc, imgs.iter().map(|i| vk::Image::from_raw(i.image)).collect::<Vec<_>>())
     };
     let samples = if msaa { 4 } else { 1 };
+    let (chains, layers) = if array { (1, 2) } else { (2, 1) };
     let eyes: Vec<_> =
-        (0..2).map(|_| make_swapchain(colour, EYE, samples, xr::SwapchainUsageFlags::COLOR_ATTACHMENT, format_list)).collect();
+        (0..chains).map(|_| make_swapchain(colour, EYE, samples, layers, xr::SwapchainUsageFlags::COLOR_ATTACHMENT, format_list)).collect();
+    // Where eye e is: (its swapchain in `eyes`, the array layer).
+    let eye_at = |e: usize| if array { (0, e as u32) } else { (e, 0) };
     let depths: Vec<_> = if depth_mode {
-        (0..2).map(|_| make_swapchain(depth_format, EYE, 1, xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT, false)).collect()
+        (0..2).map(|_| make_swapchain(depth_format, EYE, 1, 1, xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT, false)).collect()
     } else {
         Vec::new()
     };
-    let quad = make_swapchain(colour, QUAD, 1, xr::SwapchainUsageFlags::COLOR_ATTACHMENT, false);
+    let quad = make_swapchain(colour, QUAD, 1, 1, xr::SwapchainUsageFlags::COLOR_ATTACHMENT, false);
 
     // `formatlist`: an SRGB view of every eye image, and a render pass that
     // clears through it (values are written sRGB-encoded).
@@ -648,10 +654,10 @@ unsafe fn run() -> i32 {
         check!(wait_image(sc, &wi));
         idx as usize
     };
-    let sub_image = |sc: xr::Swapchain, w: u32| xr::SwapchainSubImage {
+    let sub_image = |sc: xr::Swapchain, w: u32, layer: u32| xr::SwapchainSubImage {
         swapchain: sc,
         image_rect: xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 }, extent: xr::Extent2Di { width: w as i32, height: w as i32 } },
-        image_array_index: 0,
+        image_array_index: layer,
     };
 
     // ------------------------------------------------ frames
@@ -694,7 +700,9 @@ unsafe fn run() -> i32 {
         device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
         device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
         for e in 0..2 {
-            let img = eyes[e].1[eye_idx[e]];
+            let (chain, layer) = eye_at(e);
+            let img = eyes[chain].1[eye_idx[chain]];
+            let eye_range = vk::ImageSubresourceRange { base_array_layer: layer, ..colour_range };
             if let Some(pass) = srgb_pass {
                 // Top half cleared by the pass, bottom half by a clear inside it.
                 let (top, bottom) = linear_patterns[e];
@@ -728,11 +736,11 @@ unsafe fn run() -> i32 {
                 device.cmd_end_render_pass(cmd);
                 continue;
             }
-            barrier(to(img, colour_range, attach, dst));
+            barrier(to(img, eye_range, attach, dst));
             if msaa {
                 let (top, _) = patterns[e];
                 let c = vk::ClearColorValue { float32: [top[0] as f32 / 255.0, top[1] as f32 / 255.0, top[2] as f32 / 255.0, 1.0] };
-                device.cmd_clear_color_image(cmd, img, dst, &c, &[colour_range]);
+                device.cmd_clear_color_image(cmd, img, dst, &c, &[eye_range]);
             } else {
                 let region = vk::BufferImageCopy {
                     buffer_offset: 0,
@@ -741,7 +749,7 @@ unsafe fn run() -> i32 {
                     image_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         mip_level: 0,
-                        base_array_layer: 0,
+                        base_array_layer: layer,
                         layer_count: 1,
                     },
                     image_offset: vk::Offset3D::default(),
@@ -749,7 +757,7 @@ unsafe fn run() -> i32 {
                 };
                 device.cmd_copy_buffer_to_image(cmd, pictures[e], img, dst, &[region]);
             }
-            barrier(to(img, colour_range, dst, attach));
+            barrier(to(img, eye_range, dst, attach));
         }
         for (e, (_, imgs)) in depths.iter().enumerate() {
             let img = imgs[depth_idx[e]];
@@ -790,7 +798,7 @@ unsafe fn run() -> i32 {
             .map(|(e, (sc, _))| xr::CompositionLayerDepthInfoKHR {
                 ty: xr::CompositionLayerDepthInfoKHR::TYPE,
                 next: std::ptr::null(),
-                sub_image: sub_image(*sc, EYE),
+                sub_image: sub_image(*sc, EYE, 0),
                 min_depth: 0.0,
                 max_depth: 1.0,
                 near_z: depth_eyes[e].0,
@@ -798,12 +806,15 @@ unsafe fn run() -> i32 {
             })
             .collect();
         let proj_views: Vec<xr::CompositionLayerProjectionView> = (0..2)
-            .map(|e| xr::CompositionLayerProjectionView {
-                ty: xr::CompositionLayerProjectionView::TYPE,
-                next: depth_infos.get(e).map_or(std::ptr::null(), |d| d as *const _ as *const c_void),
-                pose: views[e].pose,
-                fov: views[e].fov,
-                sub_image: sub_image(eyes[e].0, EYE),
+            .map(|e| {
+                let (chain, layer) = eye_at(e);
+                xr::CompositionLayerProjectionView {
+                    ty: xr::CompositionLayerProjectionView::TYPE,
+                    next: depth_infos.get(e).map_or(std::ptr::null(), |d| d as *const _ as *const c_void),
+                    pose: views[e].pose,
+                    fov: views[e].fov,
+                    sub_image: sub_image(eyes[chain].0, EYE, layer),
+                }
             })
             .collect();
         let proj = xr::CompositionLayerProjection {
@@ -820,7 +831,7 @@ unsafe fn run() -> i32 {
             layer_flags: xr::CompositionLayerFlags::EMPTY,
             space,
             eye_visibility: xr::EyeVisibility::BOTH,
-            sub_image: sub_image(quad.0, QUAD),
+            sub_image: sub_image(quad.0, QUAD, 0),
             pose: xr::Posef { orientation: xr::Quaternionf::IDENTITY, position: xr::Vector3f { x: 0.0, y: 0.0, z: -1.5 } },
             size: xr::Extent2Df { width: 0.6, height: 0.6 },
         };

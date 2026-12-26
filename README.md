@@ -736,11 +736,12 @@ recording `gio trash`, and the window's settings live in
 Without a display, or with `XRMIMIC_HIDDEN=1`, the headset runs headless: the
 user is driven by the `XRMIMIC_TEST_*` hooks and the control API, and frames
 can be checked with `XRMIMIC_CAPTURE` (projection colour only) or the control
-API. `/v1/capture/eyes` then reads the projection layer's eyes back (not MSAA
-ones). `/v1/capture/window` gives the same picture, or, while the Depth view is
-on (`POST /v1/views {"depth": true}` or `XRMIMIC_TEST_DEPTH_VIEW=1`), each
-eye's depth as the Windows Depth view draws it. Other layers are not
-composited headless.
+API. `/v1/capture/eyes` then reads the projection layer's eyes back (MSAA
+ones resolved). `/v1/capture/window` gives the same picture, or, while the
+Depth view is on (`POST /v1/views {"depth": true}` or
+`XRMIMIC_TEST_DEPTH_VIEW=1`), each eye's depth as the Windows Depth view
+draws it (not MSAA depth). Other layers
+are not composited headless.
 
 ```sh
 cargo build --release -p xrmimic-runtime
@@ -1118,7 +1119,8 @@ Godot 4, LÖVR (v2) and Unreal Engine (v1) can run against it.
 - v2: the app's Vulkan instance and device are created through
   `xrCreateVulkanInstanceKHR` and `xrCreateVulkanDeviceKHR`. XRMimic adds
   `VK_KHR_external_memory_win32`, `VK_KHR_external_semaphore_win32` and
-  timeline semaphores to the device.
+  timeline semaphores to the device, where the GPU has them (the log's
+  `vkCreateDevice for the app` line lists the extensions added).
 - v1: the app creates its instance and device itself, with the extensions
   `xrGetVulkanInstanceExtensionsKHR` and `xrGetVulkanDeviceExtensionsKHR`
   list (external memory and semaphores, dedicated allocation). Its device
@@ -1129,6 +1131,14 @@ Godot 4, LÖVR (v2) and Unreal Engine (v1) can run against it.
   D3D11 textures cannot be imported there, so each frame is read back into
   memory and uploaded, with CPU waits. The log's `Vulkan session` line says
   which way is used.
+- XRMimic uses the app's queue only in `xrEndFrame` and at a swapchain's first
+  `xrAcquireSwapchainImage` (on Linux too). It waits for its own copies when a
+  swapchain or session is destroyed, not for the app's work: the app must
+  finish that before `xrDestroySwapchain` or `xrDestroySession`.
+- A swapchain the GPU cannot make is refused, on Linux too, and the log says
+  why: `XR_ERROR_FEATURE_UNSUPPORTED` for its sample count, usage, mips (also
+  more than its size has) or layers, `XR_ERROR_VALIDATION_FAILURE` for a width
+  or height over the GPU's limit.
 - Either way the physical device (`xrGetVulkanGraphicsDevice2KHR` or
   `xrGetVulkanGraphicsDeviceKHR`) is the GPU that D3D11 apps are told to use.
 - The app renders into ordinary Vulkan swapchain images. At `xrEndFrame`,
@@ -1149,10 +1159,11 @@ Godot 4, LÖVR (v2) and Unreal Engine (v1) can run against it.
   are refused (`XR_ERROR_VALIDATION_FAILURE`).
 - `cargo run --release -p xrmimic-runtime --example vk_client` is a small
   Vulkan client. With `XRMIMIC_TEST_SNAPSHOT=<out.bmp>` it checks the window's
-  picture: `-- msaa`, `-- depth`, `-- depth16` and `-- depth32s8` (finite
-  reversed Z, as Godot sends it) cover MSAA eyes and the
-  Depth view. `-- v1` (alone or with any of those) makes the client create its
-  own instance and device through `XR_KHR_vulkan_enable`. `-- late` (likewise)
+  picture: `-- msaa`, `-- array` (both eyes in one two-layer swapchain),
+  `-- depth`, `-- depth16` and `-- depth32s8` (finite reversed Z, as Godot
+  sends it) cover MSAA eyes, array swapchains and the Depth view.
+  `-- v1` (alone or with any of those) makes the client create its own
+  instance and device through `XR_KHR_vulkan_enable`. `-- late` (likewise)
   hands back a device made earlier without extensions, as Unity does. `-- formatlist`
   makes R8G8B8A8_UNORM eye swapchains that list UNORM and SRGB, clears them
   through SRGB views in a render pass, and checks the window shows the
@@ -1172,8 +1183,8 @@ requirements, at feature level 11_0. Formats: the D3D11 colour formats, and
 for depth `D32_FLOAT`, `D16_UNORM` and `D32_FLOAT_S8X24_UINT`.
 `D24_UNORM_S8_UINT` (its depth plane would need unpacking) and MSAA depth
 swapchains are not offered. `--example d3d12_client` is the D3D12 twin of
-`vk_client`, with the same modes and checks, and `depth-srgb`: `depth` with
-sRGB eyes, whose depth greys must come out as plain values (within 6 of
+`vk_client`, with the same checks and the modes `msaa`, `depth`, `depth16`,
+`depth32s8` and `depth-srgb`: `depth` with sRGB eyes, whose depth greys must come out as plain values (within 6 of
 1 / (1 + d/2), as in every depth mode). `XRMIMIC_D3D12_DEBUG=1` turns
 on the D3D12 debug layer and prints its messages.
 
@@ -1212,7 +1223,7 @@ node tools\smoke\smoke.mjs
 `tests/xrmimic_test.py` checks every feature from Python with nothing but the
 standard library: `ctypes` loads `xrmimic_runtime.dll` the way the OpenXR
 loader does, makes a D3D11 device through `d3d11.dll`, and renders with plain
-clears and texture uploads; `unittest` runs 36 tests (about a minute and a half), each
+clears and texture uploads; `unittest` runs 37 tests (about a minute and a half), each
 in its own process because XRMimic reads some settings once per process. They
 cover the API (extensions, properties, strings and paths, the session's states,
 reference spaces and STAGE bounds, swapchain formats and the errors a runtime
@@ -1221,9 +1232,10 @@ pacing, time conversion, actions, bound sources, haptics, the visibility mask's
 three meshes per eye and its change event, the EPIC field of view), the
 simulated head motion, a controller put down by itself, the Input tab, hands, a
 device preset and a play-area change, and in the window's snapshots:
-projection, quad (both eyes, one eye), cylinder, equirect and cube layers, MSAA
-colour and depth, the Depth and Centre views, reprojection with and without
-depth, depth-tested layers, the boundary and the haptics bar.
+projection, quad (both eyes, one eye), cylinder, equirect and cube layers, both
+eyes in one array swapchain, MSAA colour and depth, the Depth and Centre
+views, reprojection with and without depth, depth-tested layers, the
+boundary and the haptics bar.
 Test scripts are covered over `/v1/script` (`script_api`: checks, errors,
 hooks, pixels, `/v1/user`, a recording replayed) and on the native demo
 (`DemoScriptTest`, which needs `cargo build --release --examples`): a passing
@@ -1378,8 +1390,7 @@ action refused), STAGE's bounds, and that a controller put down by itself
 - Hands are posed from curls and a pinch, not tracked motion; no hand meshes
   (`XR_FB_hand_tracking_mesh`).
 - MSAA swapchains: 2x and 4x where the device supports the format (resolved
-  for the window; no MSAA cube maps or mip chains). On Linux they are accepted
-  but `XRMIMIC_CAPTURE` skips MSAA eyes.
+  for the window and the captures; no MSAA cube maps or mip chains).
 - A controller moved by itself keeps its pose until R; the gamepad does not move it.
 - `XRMIMIC_TEST_*` variables exist for the smoke check only.
 

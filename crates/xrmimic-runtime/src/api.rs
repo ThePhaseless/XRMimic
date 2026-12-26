@@ -1146,11 +1146,14 @@ pub unsafe extern "system" fn create_swapchain(
 
 pub unsafe extern "system" fn destroy_swapchain(swapchain: xr::Swapchain) -> xr::Result {
     crate::traced!("xrDestroySwapchain", [swapchain], || {
-        if rt().swapchains.remove(&swapchain.into_raw()).is_some() {
-            xr::Result::SUCCESS
-        } else {
-            xr::Result::ERROR_HANDLE_INVALID
+        let mut rt = rt();
+        let Some(sc) = rt.swapchains.remove(&swapchain.into_raw()) else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        if let Some(s) = rt.sessions.get(&sc.session) {
+            s.gfx.finish();
         }
+        xr::Result::SUCCESS
     })
 }
 
@@ -1183,11 +1186,15 @@ pub unsafe extern "system" fn acquire_image(
 ) -> xr::Result {
     crate::traced!("xrAcquireSwapchainImage", [swapchain, _info, index], || {
         let mut rt = rt();
+        let rt = &mut *rt;
         let Some(sc) = rt.swapchains.get_mut(&swapchain.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
         if sc.acquired.len() >= sc.images.len() {
             return xr::Result::ERROR_CALL_ORDER_INVALID;
+        }
+        if let Some(Err(e)) = rt.sessions.get(&sc.session).map(|s| s.gfx.first_use(sc)) {
+            return e;
         }
         let i = sc.next_index;
         sc.next_index = (i + 1) % sc.images.len() as u32;

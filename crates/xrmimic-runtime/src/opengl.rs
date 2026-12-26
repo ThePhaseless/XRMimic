@@ -401,6 +401,17 @@ unsafe fn gl_string(gl: &Gl, what: u32) -> String {
     std::ffi::CStr::from_ptr(p as *const std::ffi::c_char).to_string_lossy().into_owned()
 }
 
+/// Clear the errors the app left unread, so that the next glGetError is about
+/// our own calls. At most 16: a lost context can report an error for ever.
+unsafe fn clear_errors(gl: &Gl, call: &str) {
+    for _ in 0..16 {
+        match (gl.glGetError)() {
+            0 => break,
+            e => xlog!("{call}: the app left GL error {e:#x} unread"),
+        }
+    }
+}
+
 /// An OpenGL session: the app's context, a D3D11 device of the runtime's own
 /// on the default adapter, and that device opened for interop in the context.
 pub unsafe fn session(next: *const c_void, shared: Arc<Shared>) -> Result<SessionGfx, xr::Result> {
@@ -720,6 +731,7 @@ impl Bridge {
         let ctx = self.ctx.clone();
         let made = unsafe {
             ctx.with_context(|gl| -> Result<Images, String> {
+                clear_errors(gl, "xrCreateSwapchain");
                 let mut app = vec![0u32; 3];
                 (gl.glCreateTextures)(target, 3, app.as_mut_ptr());
                 for &t in &app {
@@ -869,6 +881,9 @@ impl Bridge {
             }
             if (gl.wglDXLockObjectsNV)(ctx.device, handles.len() as i32, handles.as_mut_ptr()) == 0 {
                 return Err(format!("wglDXLockObjectsNV failed: {}", windows::core::Error::from_thread()));
+            }
+            if !self.checked {
+                clear_errors(gl, "xrEndFrame");
             }
             let any_depth = copies.iter().any(|c| c.depth);
             let saved = Saved::take(gl, any_depth);

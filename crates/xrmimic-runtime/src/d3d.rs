@@ -728,6 +728,23 @@ impl SessionGfx {
         })
     }
 
+    /// A Vulkan app's swapchain at its first xrAcquireSwapchainImage
+    /// (crate::vk's `first_use`); nothing for the others.
+    pub fn first_use(&self, sc: &mut SwapchainData) -> Result<(), xr::Result> {
+        match (&self.vk, &mut sc.vk) {
+            (Some(b), Some(images)) => b.first_use(images),
+            _ => Ok(()),
+        }
+    }
+
+    /// Wait for our own copies of a Vulkan app's images, so a swapchain can go
+    /// (the other APIs count references to theirs).
+    pub fn finish(&self) {
+        if let Some(b) = &self.vk {
+            b.finish();
+        }
+    }
+
     /// The eyes' ring, each eye `eye_w` x `eye_h`, and its fence.
     fn ensure_compositor(&mut self, eye_w: u32, eye_h: u32, format: DXGI_FORMAT) -> Result<(), String> {
         if self.compositor.as_ref().is_some_and(|c| c.ring.fits(eye_w * 2, eye_h, format)) {

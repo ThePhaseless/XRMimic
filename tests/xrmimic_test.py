@@ -455,10 +455,10 @@ def check(r, what=''):
 
 
 class Swapchain:
-    def __init__(self, app, width, height, fmt=RGBA8, samples=1, faces=1, depth=False):
+    def __init__(self, app, width, height, fmt=RGBA8, samples=1, faces=1, depth=False, layers=1):
         self.app, self.width, self.height, self.fmt, self.faces = app, width, height, fmt, faces
         ci = SwapchainCreateInfo(usageFlags=USAGE_DEPTH if depth else USAGE_COLOR, format=fmt, sampleCount=samples,
-                                 width=width, height=height, faceCount=faces, arraySize=1, mipCount=1)
+                                 width=width, height=height, faceCount=faces, arraySize=layers, mipCount=1)
         self.handle = c_uint64()
         check(app.f('xrCreateSwapchain')(app.session, byref(ci), byref(self.handle)), 'xrCreateSwapchain')
         n = c_uint32()
@@ -471,6 +471,8 @@ class Swapchain:
             self.views = [d3d.dsv(t) for t in self.textures]
         elif faces == 6:
             self.views = [[d3d.rtv(t, f) for f in range(6)] for t in self.textures]
+        elif layers > 1:
+            self.views = [[d3d.rtv(t, l) for l in range(layers)] for t in self.textures]
         else:
             self.views = [d3d.rtv(t) for t in self.textures]
 
@@ -482,8 +484,8 @@ class Swapchain:
         fn(self.views[idx.value], self.textures[idx.value])
         check(self.app.f('xrReleaseSwapchainImage')(self.handle, None), 'release')
 
-    def sub(self, x=0, y=0, w=None, h=None):
-        return SwapchainSubImage(self.handle.value, Rect2Di(x, y, w or self.width, h or self.height), 0)
+    def sub(self, x=0, y=0, w=None, h=None, layer=0):
+        return SwapchainSubImage(self.handle.value, Rect2Di(x, y, w or self.width, h or self.height), layer)
 
 
 DEFAULT_EXTENSIONS = [
@@ -682,14 +684,15 @@ class App:
         self.f('xrDestroyInstance')(self.instance)
 
     # -- layers
-    def projection(self, swapchains, views, depth=None, stale=0.0):
+    def projection(self, swapchains, views, depth=None, stale=0.0, layers=(0, 0)):
         """A projection layer: per eye, its own swapchain (list of 2) and, if
-        given, depth info (list of 2 CompositionLayerDepthInfo)."""
+        given, depth info (list of 2 CompositionLayerDepthInfo) and the array
+        layer it is in."""
         pv = (CompositionLayerProjectionView * 2)()
         for e in range(2):
             p = Posef.from_buffer_copy(views[e].pose)
             p.position.x -= stale
-            pv[e] = CompositionLayerProjectionView(pose=p, fov=views[e].fov, subImage=swapchains[e].sub())
+            pv[e] = CompositionLayerProjectionView(pose=p, fov=views[e].fov, subImage=swapchains[e].sub(layer=layers[e]))
             if depth:
                 pv[e].next = ctypes.addressof(depth[e])
         layer = CompositionLayerProjection(space=self.local.value, viewCount=2, views=pv)
@@ -1446,6 +1449,28 @@ def s_layers():
     cw, ch, cpx = read_bmp(cap)
     c.colour('capture: left eye', cpx(cw // 4, ch // 2), rgb(RED))
     c.colour('capture: right eye', cpx(3 * cw // 4, ch // 2), rgb(GREEN))
+    return c
+
+
+@scenario
+def s_array():
+    """Both eyes in one two-layer swapchain (single-pass stereo): each eye shows
+    its own layer, in the window and in the frame capture."""
+    c = Checks()
+    app = App()
+    app.start()
+    eyes = Swapchain(app, app.eye_w, app.eye_h, layers=2)
+
+    def render(i, views, fs):
+        eyes.paint(lambda vs, t: [app.d3d.clear(v, colour) for v, colour in zip(vs, (RED, GREEN))])
+        return [app.projection([eyes, eyes], views, layers=(0, 1))]
+    app.run(render, snapshot=snapshot_path())
+    app.stop()
+    win = Window(snapshot_path(), app.eye_w, app.eye_h)
+    cw, ch, cpx = read_bmp(os.environ['XRMIMIC_CAPTURE'])
+    for e, (name, colour) in enumerate((('left', RED), ('right', GREEN))):
+        c.colour(f'window: {name} eye is layer {e}', win.px(win.x0 + (2 * e + 1) * win.vw / 4, win.y0 + win.vh / 2), rgb(colour))
+        c.colour(f'capture: {name} eye is layer {e}', cpx((2 * e + 1) * cw // 4, ch // 2), rgb(colour))
     return c
 
 
@@ -2600,6 +2625,7 @@ TESTS = {
     'view_fov_epic': ('view_fov', {}, False),
     'layers': ('layers', {'XRMIMIC_CAPTURE_FRAME': '60'}, True),
     'layers_msaa': ('layers', {'XRMIMIC_PY_MSAA': '1', 'XRMIMIC_CAPTURE_FRAME': '60'}, True),
+    'array_eyes': ('array', {'XRMIMIC_CAPTURE_FRAME': '60'}, True),
     'cube_layer': ('cube', {}, True),
     'depth_view': ('depth_view', {'XRMIMIC_TEST_DEPTH_VIEW': '1'}, True),
     'depth_view_msaa': ('depth_view', {'XRMIMIC_TEST_DEPTH_VIEW': '1', 'XRMIMIC_PY_MSAA': '1'}, True),

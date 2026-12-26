@@ -251,6 +251,9 @@ impl Runtime {
         }
         crate::control::unregister(session);
         self.spaces.retain(|_, s| s.session != session);
+        if let Some(s) = self.sessions.get(&session) {
+            s.gfx.finish();
+        }
         self.swapchains.retain(|_, s| s.session != session);
         if let Some(mut s) = self.sessions.remove(&session) {
             if let Some(stop) = s.headset.shutdown() {

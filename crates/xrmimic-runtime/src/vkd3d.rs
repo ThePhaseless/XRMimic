@@ -15,23 +15,24 @@
 //!
 //! A device without the sharing extensions (Unity, when VR starts after its
 //! renderer, hands back the device it already has) cannot import the proxies
-//! at all: each is then an ordinary image, read back into memory after the
-//! copy and uploaded into the D3D11 texture.
+//! at all: the app's images are then read back into memory (MSAA colour
+//! resolved into an ordinary image first) and uploaded into the D3D11 texture.
 
 use crate::d3d::{self, EyeSource, SessionGfx, SwapchainData};
 use crate::shared::Shared;
+use crate::vk::{Fence, FRAME_TIMEOUT};
 use crate::xlog;
 use ash::vk;
 use ash::vk::Handle as _;
 use openxr_sys as xr;
 use std::sync::Arc;
 use windows::core::Interface;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HMODULE, LUID};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HMODULE, LUID, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 /// Command buffers in flight (one per frame).
 const IN_FLIGHT: usize = 3;
@@ -85,15 +86,15 @@ pub struct Bridge {
     mem_ext: ash::khr::external_memory_win32::Device,
     /// The device can import the D3D11 textures; if not, frames go through memory.
     shared: bool,
-    /// The D3D11 fence imported as a timeline semaphore; null when the app
-    /// made the device (v1, Unity), and the sync is then on the CPU.
+    /// The D3D11 fence imported as a timeline semaphore; null when the
+    /// device has none (v1, Unity), and the sync is then on the CPU.
     semaphore: vk::Semaphore,
     fence: ID3D11Fence,
     /// v1: signalled when the D3D11 fence reaches a value waited for.
     event: HANDLE,
     ctx4: ID3D11DeviceContext4,
     cmds: [vk::CommandBuffer; IN_FLIGHT],
-    done: [vk::Fence; IN_FLIGHT],
+    done: [Fence; IN_FLIGHT],
     next: usize,
     /// The fence value of the last Vulkan copy, and the one at which the
     /// D3D11 side last finished reading the proxies.
@@ -108,11 +109,10 @@ impl Drop for Bridge {
     fn drop(&mut self) {
         let d = &self.vk.device;
         unsafe {
-            let _ = d.queue_wait_idle(self.vk.queue);
-            for f in self.done {
-                d.destroy_fence(f, None);
+            // (The command buffers go with `vk`'s pool.)
+            for f in &self.done {
+                f.destroy(d);
             }
-            d.free_command_buffers(self.vk.pool, &self.cmds);
             if self.semaphore != vk::Semaphore::null() {
                 d.destroy_semaphore(self.semaphore, None);
             }
@@ -132,6 +132,7 @@ impl Drop for Bridge {
 pub struct Images {
     sc: crate::vk::SwapchainData,
     device: ash::Device,
+    /// Null where the app's image is read back itself (not `shared`, no MSAA).
     proxies: Vec<(vk::Image, vk::DeviceMemory)>,
     format: vk::Format,
     layers: u32,
@@ -140,10 +141,10 @@ pub struct Images {
     height: u32,
 }
 
+// No copy uses them any more: `Bridge::finish` comes first.
 impl Drop for Images {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
             for (i, m) in self.proxies.drain(..) {
                 self.device.destroy_image(i, None);
                 self.device.free_memory(m, None);
@@ -156,6 +157,7 @@ impl Drop for Images {
 #[derive(Clone, Copy, PartialEq)]
 pub struct VkCopy {
     app: vk::Image,
+    /// Null: straight into the staging buffer.
     proxy: vk::Image,
     format: vk::Format,
     samples: u32,
@@ -277,88 +279,77 @@ pub unsafe fn session(next: *const std::ffi::c_void, shared: Arc<Shared>) -> Res
         .ok_or_else(|| fail("no adapter", &()))?;
     let (device, fence, handle) = runtime_device(luid).map_err(|e| fail("D3D11 side", &e))?;
 
-    let d = &vkg.device;
+    let handle = windows::core::Owned::new(handle);
     // An extension that is off has no functions, and calling one aborts: a
     // v2 app may hand back a device made without the runtime's extensions.
-    let has = |name: &std::ffi::CStr| (vkg.instance.fp_v1_0().get_device_proc_addr)(d.handle(), name.as_ptr()).is_some();
+    let has = |name: &std::ffi::CStr| (vkg.instance.fp_v1_0().get_device_proc_addr)(vkg.device.handle(), name.as_ptr()).is_some();
     let can_import = has(c"vkGetMemoryWin32HandlePropertiesKHR");
-    // A device the runtime made (v2) has timeline semaphores, and the D3D11
-    // fence is imported as one. The app's own (v1, Unity): CPU waits.
+    // A device the runtime made (v2) has timeline semaphores where the GPU
+    // does, and the D3D11 fence is imported as one. Else (v1, Unity): CPU waits.
     let timeline = can_import
-        && crate::vk::runtime_created(d.handle())
+        && crate::vk::asked_timeline(vkg.device.handle())
         && has(c"vkImportSemaphoreWin32HandleKHR")
         && has(c"vkGetSemaphoreCounterValueKHR");
-    let mut semaphore = vk::Semaphore::null();
-    let mut event = HANDLE::default();
+    let mem_ext = ash::khr::external_memory_win32::Device::new(&vkg.instance, &vkg.device);
+    let mut gfx = SessionGfx::new(device, shared);
+    let ctx4: ID3D11DeviceContext4 = gfx.context.cast().map_err(|e| fail("ID3D11DeviceContext4", &e))?;
+    // From here a failure drops what is made.
+    let mut b = Bridge {
+        vk: vkg,
+        mem_ext,
+        shared: can_import,
+        semaphore: vk::Semaphore::null(),
+        fence,
+        event: HANDLE::default(),
+        ctx4,
+        cmds: Default::default(),
+        done: Default::default(),
+        next: 0,
+        value: 0,
+        read: 0,
+        staging: None,
+    };
+    let d = &b.vk.device;
     if timeline {
         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-        semaphore = match d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = CloseHandle(handle);
-                return Err(fail("timeline semaphore", &e));
-            }
-        };
-        let sem_ext = ash::khr::external_semaphore_win32::Device::new(&vkg.instance, d);
-        let imported = sem_ext.import_semaphore_win32_handle(
-            &vk::ImportSemaphoreWin32HandleInfoKHR::default()
-                .semaphore(semaphore)
-                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE)
-                .handle(handle.0 as isize),
-        );
-        let _ = CloseHandle(handle);
-        if let Err(e) = imported {
-            d.destroy_semaphore(semaphore, None);
-            return Err(fail("importing the D3D11 fence", &e));
-        }
+        b.semaphore = d
+            .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None)
+            .map_err(|e| fail("timeline semaphore", &e))?;
+        ash::khr::external_semaphore_win32::Device::new(&b.vk.instance, d)
+            .import_semaphore_win32_handle(
+                &vk::ImportSemaphoreWin32HandleInfoKHR::default()
+                    .semaphore(b.semaphore)
+                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE)
+                    .handle(handle.0 as isize),
+            )
+            .map_err(|e| fail("importing the D3D11 fence", &e))?;
     } else {
-        let _ = CloseHandle(handle);
-        event = CreateEventW(None, false, false, None).map_err(|e| fail("fence event", &e))?;
+        b.event = CreateEventW(None, false, false, None).map_err(|e| fail("fence event", &e))?;
     }
-    let cmds: [vk::CommandBuffer; IN_FLIGHT] = d
+    b.cmds = d
         .allocate_command_buffers(
             &vk::CommandBufferAllocateInfo::default()
-                .command_pool(vkg.pool)
+                .command_pool(b.vk.pool)
                 .level(vk::CommandBufferLevel::PRIMARY)
                 .command_buffer_count(IN_FLIGHT as u32),
         )
         .map_err(|e| fail("command buffers", &e))?
         .try_into()
         .unwrap();
-    let mut done = [vk::Fence::null(); IN_FLIGHT];
-    for f in done.iter_mut() {
-        *f = d
-            .create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)
-            .map_err(|e| fail("fence", &e))?;
+    for f in b.done.iter_mut() {
+        *f = Fence::new(d).map_err(|e| fail("fence", &e))?;
     }
-    let mem_ext = ash::khr::external_memory_win32::Device::new(&vkg.instance, d);
-    let mut gfx = SessionGfx::new(device, shared);
-    let ctx4: ID3D11DeviceContext4 = gfx.context.cast().map_err(|e| fail("ID3D11DeviceContext4", &e))?;
     xlog!(
         "Vulkan session: frames go through D3D11 on adapter {:#x}:{:#x} ({})",
         luid.HighPart,
         luid.LowPart,
         match (can_import, timeline) {
             (true, true) => "shared textures; shared fence as a timeline semaphore",
-            (true, false) => "shared textures; the app's own device: CPU waits",
+            (true, false) => "shared textures; no timeline semaphores: CPU waits",
             (false, _) => "the app's device cannot share textures: copies through memory, CPU waits",
         }
     );
-    gfx.vk = Some(Box::new(Bridge {
-        vk: vkg,
-        mem_ext,
-        shared: can_import,
-        semaphore,
-        fence,
-        event,
-        ctx4,
-        cmds,
-        done,
-        next: 0,
-        value: 0,
-        read: 0,
-        staging: None,
-    }));
+    gfx.vk = Some(Box::new(b));
     Ok(gfx)
 }
 
@@ -366,6 +357,18 @@ impl Bridge {
     /// The formats offered: those with proxies that the app's GPU renders to.
     pub fn swapchain_formats(&self) -> Vec<i64> {
         all_formats().into_iter().filter(|&f| self.vk.renders_to(f)).map(|f| f.as_raw() as i64).collect()
+    }
+
+    /// The app's images at the swapchain's first xrAcquireSwapchainImage.
+    pub fn first_use(&self, images: &mut Images) -> Result<(), xr::Result> {
+        self.vk.first_use(&mut images.sc)
+    }
+
+    /// Wait until no copy of ours uses the app's images or their proxies.
+    pub fn finish(&self) {
+        for f in &self.done {
+            let _ = unsafe { f.wait(&self.vk.device, u64::MAX) };
+        }
     }
 
     /// The app's swapchain images, and a proxy for each.
@@ -387,18 +390,10 @@ impl Bridge {
         let sc = self.vk.create_swapchain(session, ci)?;
         let layers = ci.array_size.max(1) * ci.face_count;
         let mut textures = Vec::new();
-        let mut proxies = Vec::new();
-        for _ in 0..sc.images.len() {
-            let (tex, img) = unsafe { self.proxy(device, ci.width, ci.height, layers, proxy_dxgi, vk_proxy) }.map_err(|e| {
-                xlog!("swapchain proxy ({}x{} x{layers}, format {}): {e}", ci.width, ci.height, proxy_dxgi.0);
-                xr::Result::ERROR_RUNTIME_FAILURE
-            })?;
-            textures.push(tex);
-            proxies.push(img);
-        }
-        let images = Images {
+        // From here a failure drops what is made.
+        let mut images = Images {
             device: self.vk.device.clone(),
-            proxies,
+            proxies: Vec::new(),
             format,
             layers,
             faces: ci.face_count,
@@ -406,6 +401,14 @@ impl Bridge {
             height: ci.height,
             sc,
         };
+        for _ in 0..images.sc.images.len() {
+            let (tex, img) = unsafe { self.proxy(device, ci, layers, proxy_dxgi, vk_proxy) }.map_err(|e| {
+                xlog!("swapchain proxy ({}x{} x{layers}, format {}): {e}", ci.width, ci.height, proxy_dxgi.0);
+                xr::Result::ERROR_RUNTIME_FAILURE
+            })?;
+            textures.push(tex);
+            images.proxies.push(img);
+        }
         Ok(SwapchainData {
             session,
             images: textures,
@@ -426,38 +429,22 @@ impl Bridge {
         })
     }
 
-    /// A shared D3D11 texture and its import into the app's VkDevice (or an
-    /// ordinary image like it, when the device cannot import).
+    /// A shared D3D11 texture and its import into the app's VkDevice; not
+    /// `shared`: an ordinary image to resolve MSAA into, or none.
     unsafe fn proxy(
         &self,
         device: &ID3D11Device,
-        w: u32,
-        h: u32,
+        ci: &xr::SwapchainCreateInfo,
         layers: u32,
         dxgi: DXGI_FORMAT,
         format: vk::Format,
     ) -> Result<(ID3D11Texture2D, (vk::Image, vk::DeviceMemory)), String> {
-        let (tex, handle) = shared_texture(device, w, h, layers, dxgi)?;
-        let r = self.import(handle, w, h, layers, format);
-        let _ = CloseHandle(handle);
-        Ok((tex, r?))
-    }
-
-    unsafe fn import(
-        &self,
-        handle: HANDLE,
-        w: u32,
-        h: u32,
-        layers: u32,
-        format: vk::Format,
-    ) -> Result<(vk::Image, vk::DeviceMemory), String> {
-        let d = &self.vk.device;
-        let ty = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
-        let mut ext = vk::ExternalMemoryImageCreateInfo::default().handle_types(ty);
-        let mut info = vk::ImageCreateInfo::default()
+        let (tex, handle) = shared_texture(device, ci.width, ci.height, layers, dxgi)?;
+        let handle = windows::core::Owned::new(handle);
+        let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
-            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .extent(vk::Extent3D { width: ci.width, height: ci.height, depth: 1 })
             .mip_levels(1)
             .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)
@@ -465,38 +452,44 @@ impl Bridge {
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
-        if self.shared {
-            info = info.push_next(&mut ext);
+        let image = if self.shared {
+            self.import(*handle, info)?
+        } else if ci.sample_count > 1 {
+            let info = info.usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+            self.vk.image(&info).map_err(|e| format!("the image to resolve into: {e:?}"))?
         } else {
-            info.usage |= vk::ImageUsageFlags::TRANSFER_SRC;
-        }
-        let image = d.create_image(&info, None).map_err(|e| format!("vkCreateImage: {e:?}"))?;
+            Default::default()
+        };
+        Ok((tex, image))
+    }
+
+    unsafe fn import(&self, handle: HANDLE, info: vk::ImageCreateInfo) -> Result<(vk::Image, vk::DeviceMemory), String> {
+        let d = &self.vk.device;
+        let ty = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
+        let mut ext = vk::ExternalMemoryImageCreateInfo::default().handle_types(ty);
+        let image = d.create_image(&info.push_next(&mut ext), None).map_err(|e| format!("vkCreateImage: {e:?}"))?;
         let mut props = vk::MemoryWin32HandlePropertiesKHR::default();
         let req = d.get_image_memory_requirements(image);
-        let (bits, want) = if !self.shared {
-            (req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        } else {
-            let bits = match self.mem_ext.get_memory_win32_handle_properties(ty, handle.0 as isize, &mut props) {
-                Ok(()) if props.memory_type_bits != 0 => props.memory_type_bits & req.memory_type_bits,
-                _ => req.memory_type_bits,
-            };
-            (bits, vk::MemoryPropertyFlags::empty())
+        let bits = match self.mem_ext.get_memory_win32_handle_properties(ty, handle.0 as isize, &mut props) {
+            Ok(()) if props.memory_type_bits != 0 => props.memory_type_bits & req.memory_type_bits,
+            _ => req.memory_type_bits,
         };
-        let Some(mem_type) = self.vk.memory_type(bits, want) else {
+        let Some(mem_type) = self.vk.memory_type(bits, vk::MemoryPropertyFlags::empty()) else {
             d.destroy_image(image, None);
-            return Err("no memory type for the proxy".into());
+            return Err("no memory type for the shared texture".into());
         };
         let mut import = vk::ImportMemoryWin32HandleInfoKHR::default().handle_type(ty).handle(handle.0 as isize);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-        let mut alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
-        if self.shared {
-            alloc = alloc.push_next(&mut import).push_next(&mut dedicated);
-        }
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type)
+            .push_next(&mut import)
+            .push_next(&mut dedicated);
         let mem = match d.allocate_memory(&alloc, None) {
             Ok(m) => m,
             Err(e) => {
                 d.destroy_image(image, None);
-                return Err(format!("{}: {e:?}", if self.shared { "importing the texture" } else { "the proxy's memory" }));
+                return Err(format!("importing the texture: {e:?}"));
             }
         };
         if let Err(e) = d.bind_image_memory(image, mem, 0) {
@@ -516,7 +509,9 @@ impl Bridge {
             }
         }
         let d = &self.vk.device;
-        d.queue_wait_idle(self.vk.queue)?;
+        for f in &self.done {
+            f.wait(d, FRAME_TIMEOUT)?;
+        }
         if let Some((b, m, _)) = self.staging.take() {
             d.destroy_buffer(b, None);
             d.free_memory(m, None);
@@ -528,6 +523,8 @@ impl Bridge {
                 .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST),
             None,
         )?;
+        // Kept from here on (room for nothing yet), so a failure leaks nothing.
+        self.staging = Some((buf, vk::DeviceMemory::null(), 0));
         let req = d.get_buffer_memory_requirements(buf);
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let ty = if self.shared {
@@ -540,6 +537,7 @@ impl Bridge {
         .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
         let mem =
             d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
+        self.staging = Some((buf, mem, 0));
         d.bind_buffer_memory(buf, mem, 0)?;
         self.staging = Some((buf, mem, size));
         Ok(buf)
@@ -573,10 +571,13 @@ impl Bridge {
     /// The D3D11 side has read the proxies (its copies are queued): signal it.
     pub fn read_done(&mut self, value: u64) {
         unsafe {
-            let _ = self.ctx4.Signal(&self.fence, value);
+            // A value that is never signalled must not be waited for.
+            match self.ctx4.Signal(&self.fence, value) {
+                Ok(()) => self.read = value,
+                Err(e) => xlog!("signalling the shared fence failed: {e}"),
+            }
             self.gfx_flush();
         }
-        self.read = value;
     }
 
     unsafe fn gfx_flush(&self) {
@@ -590,13 +591,15 @@ impl Bridge {
     }
 
     /// v1: block until the D3D11 side has read the proxies (its fence at `value`).
-    unsafe fn wait_read(&self, value: u64) {
-        if self.fence.GetCompletedValue() >= value {
-            return;
+    unsafe fn wait_read(&self, value: u64) -> Result<(), vk::Result> {
+        // (A loop: a wait given up on may leave the event set.)
+        while self.fence.GetCompletedValue() < value {
+            let asked = self.fence.SetEventOnCompletion(value, self.event);
+            if asked.is_err() || WaitForSingleObject(self.event, (FRAME_TIMEOUT / 1_000_000) as u32) != WAIT_OBJECT_0 {
+                return Err(vk::Result::TIMEOUT);
+            }
         }
-        if self.fence.SetEventOnCompletion(value, self.event).is_ok() {
-            WaitForSingleObject(self.event, INFINITE);
-        }
+        Ok(())
     }
 
     /// Not `shared`: the copies' texels, now in the staging buffer, into the
@@ -633,8 +636,7 @@ impl Bridge {
         let d = &self.vk.device;
         let i = self.next;
         self.next = (self.next + 1) % IN_FLIGHT;
-        d.wait_for_fences(&[self.done[i]], true, u64::MAX)?;
-        d.reset_fences(&[self.done[i]])?;
+        self.done[i].wait(d, FRAME_TIMEOUT)?;
         let cmd = self.cmds[i];
         d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
@@ -686,14 +688,6 @@ impl Bridge {
                 vk::AccessFlags::MEMORY_WRITE,
                 vk::AccessFlags::TRANSFER_READ,
             ));
-            before.push(barrier(
-                c.proxy,
-                range(c, vk::ImageAspectFlags::COLOR),
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::AccessFlags::empty(),
-                vk::AccessFlags::TRANSFER_WRITE,
-            ));
             after.push(barrier(
                 c.app,
                 range(c, app_aspect(c)),
@@ -701,6 +695,17 @@ impl Bridge {
                 app_layout(c),
                 vk::AccessFlags::TRANSFER_READ,
                 vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            ));
+            if c.proxy == vk::Image::null() {
+                continue;
+            }
+            before.push(barrier(
+                c.proxy,
+                range(c, vk::ImageAspectFlags::COLOR),
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
             ));
             after.push(barrier(
                 c.proxy,
@@ -729,17 +734,17 @@ impl Bridge {
         let mut depth_regions = Vec::new();
         for (c, &offset) in copies.iter().zip(&offsets) {
             let colour = vk::ImageAspectFlags::COLOR;
-            if is_depth(c.format) {
+            if is_depth(c.format) || c.proxy == vk::Image::null() {
                 let region = vk::BufferImageCopy {
                     buffer_offset: offset,
-                    buffer_row_length: 0,
-                    buffer_image_height: 0,
-                    image_subresource: layers(c, vk::ImageAspectFlags::DEPTH),
-                    image_offset: vk::Offset3D::default(),
+                    image_subresource: layers(c, if is_depth(c.format) { vk::ImageAspectFlags::DEPTH } else { colour }),
                     image_extent: extent(c),
+                    ..Default::default()
                 };
                 d.cmd_copy_image_to_buffer(cmd, c.app, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging.unwrap(), &[region]);
-                depth_regions.push((c, region));
+                if c.proxy != vk::Image::null() {
+                    depth_regions.push((c, region));
+                }
             } else if c.samples > 1 {
                 let region = vk::ImageResolve {
                     src_subresource: layers(c, colour),
@@ -807,8 +812,8 @@ impl Bridge {
             &after,
         );
         if !self.shared {
-            // Depth is in the buffer already; colour from its proxy.
-            for (c, &offset) in copies.iter().zip(&offsets).filter(|(c, _)| !is_depth(c.format)) {
+            // The rest is in the buffer already; resolved MSAA from its proxy.
+            for (c, &offset) in copies.iter().zip(&offsets).filter(|(c, _)| c.proxy != vk::Image::null()) {
                 let region = vk::BufferImageCopy {
                     buffer_offset: offset,
                     image_subresource: layers(c, vk::ImageAspectFlags::COLOR),
@@ -836,10 +841,10 @@ impl Bridge {
         if !self.timeline() {
             // v1: the proxies are free once the D3D11 fence says so; the
             // copies are then waited for here, so D3D11 reads them at once.
-            self.wait_read(self.read);
+            self.wait_read(self.read)?;
             let cmds = [cmd];
-            d.queue_submit(self.vk.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.done[i])?;
-            d.wait_for_fences(&[self.done[i]], true, u64::MAX)?;
+            self.done[i].submit(d, self.vk.queue, vk::SubmitInfo::default().command_buffers(&cmds))?;
+            self.done[i].wait(d, FRAME_TIMEOUT)?;
             if !self.shared {
                 self.upload(copies, textures, &offsets)?;
             }
@@ -859,7 +864,7 @@ impl Bridge {
             .wait_dst_stage_mask(&stages)
             .command_buffers(&cmds)
             .signal_semaphores(&sems);
-        d.queue_submit(self.vk.queue, &[submit], self.done[i])?;
+        self.done[i].submit(d, self.vk.queue, submit)?;
         Ok(self.value)
     }
 }

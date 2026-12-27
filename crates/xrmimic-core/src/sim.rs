@@ -169,6 +169,9 @@ pub struct SimState {
     pub yaw: f32,
     pub pitch: f32,
     pub ipd: f32,
+    /// Each eye's turn about the head's vertical axis (positive left).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub eye_yaw: [f32; 2],
     /// Standing eye height; LOCAL space starts here above the floor.
     pub eye_height_m: f32,
     pub active_controller: usize,
@@ -225,6 +228,7 @@ impl SimState {
             yaw: 0.0,
             pitch: 0.0,
             ipd: device.ipd,
+            eye_yaw: device.eye_yaw,
             active_controller: RIGHT,
             controllers: [ControllerInput::default(); 2],
             hand_offsets: [Vec3::new(-0.18, -0.35, -0.35), Vec3::new(0.18, -0.35, -0.35)],
@@ -345,7 +349,8 @@ impl SimState {
     pub fn eye_pose(&self, eye: usize) -> Pose {
         let half = self.ipd * 0.5;
         let x = if eye == 0 { -half } else { half };
-        self.head_pose().compose(&Pose::new(Quat::IDENTITY, Vec3::new(x, 0.0, 0.0)))
+        let turn = Quat::from_yaw_pitch_roll(self.eye_yaw[eye], 0.0, 0.0);
+        self.head_pose().compose(&Pose::new(turn, Vec3::new(x, 0.0, 0.0)))
     }
 
     /// Controller aim pose: the hand sits at a fixed offset under the head and

@@ -317,7 +317,8 @@ pub fn is_depth(f: DXGI_FORMAT) -> bool {
     DEPTH_FORMATS.contains(&f)
 }
 
-/// Adapter the runtime asks apps to use: the first hardware adapter.
+/// Adapter the runtime asks apps to use: the first hardware adapter, or
+/// without one the first there is (Windows' software one).
 pub fn default_adapter_luid() -> Option<LUID> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -329,7 +330,7 @@ pub fn default_adapter_luid() -> Option<LUID> {
             }
             i += 1;
         }
-        None
+        Some(factory.EnumAdapters1(0).ok()?.GetDesc1().ok()?.AdapterLuid)
     }
 }
 

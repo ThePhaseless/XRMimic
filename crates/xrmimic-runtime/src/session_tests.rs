@@ -1370,3 +1370,89 @@ fn destroying_the_instance_ends_its_session() {
     app.session = xr::Session::NULL;
     assert!(api("state", json!({}))["session"].is_null());
 }
+
+#[test]
+fn a_limit_acts_at_once_and_a_restart_readies_with_the_end() {
+    let app = App::new();
+    app.run();
+    let now = || api("state", json!({}))["session"]["state"].clone();
+    api("session", json!({ "limit": "SYNCHRONIZED" }));
+    assert_eq!(now(), "SYNCHRONIZED", "before the app calls anything");
+    api("session", json!({ "limit": "FOCUSED" }));
+    assert_eq!(now(), "FOCUSED");
+    assert_eq!(app.states(), [S::VISIBLE, S::SYNCHRONIZED, S::VISIBLE, S::FOCUSED]);
+    api("session", json!({ "limit": "RESTART" }));
+    assert_eq!(now(), "STOPPING");
+    assert_eq!(unsafe { crate::api::end_session(app.session) }, xr::Result::SUCCESS);
+    assert_eq!(now(), "READY");
+    assert_eq!(app.states(), [S::VISIBLE, S::SYNCHRONIZED, S::STOPPING, S::IDLE, S::READY]);
+    assert_eq!(api("state", json!({}))["session"]["limit"], "FOCUSED");
+    // Nothing to stop yet: refused, and nothing is changed.
+    app.begin();
+    assert_eq!(call("session", &json!({ "limit": "RESTART" })).unwrap_err().status, 400);
+    app.frame();
+    assert_eq!(app.states(), [S::SYNCHRONIZED, S::VISIBLE, S::FOCUSED]);
+    // A standby that is not over yet turns into a restart.
+    api("session", json!({ "limit": "IDLE" }));
+    api("session", json!({ "limit": "RESTART" }));
+    assert_eq!(unsafe { crate::api::end_session(app.session) }, xr::Result::SUCCESS);
+    assert_eq!(now(), "READY");
+}
+
+#[test]
+fn a_device_without_a_headset_has_no_system() {
+    let app = App::new();
+    let system = |form_factor| {
+        let info = xr::SystemGetInfo { ty: xr::SystemGetInfo::TYPE, next: std::ptr::null(), form_factor };
+        let mut out = xr::SystemId::NULL;
+        unsafe { crate::api::get_system(app.instance, &info, &mut out) }
+    };
+    api("device", json!({ "settings": "headset=0" }));
+    let without = [xr::FormFactor::HEAD_MOUNTED_DISPLAY, xr::FormFactor::HANDHELD_DISPLAY].map(system);
+    let shown = api("state", json!({}))["device"]["headset"].clone();
+    api("device", json!({ "settings": "headset=1" }));
+    assert_eq!(without, [xr::Result::ERROR_FORM_FACTOR_UNAVAILABLE, xr::Result::ERROR_FORM_FACTOR_UNSUPPORTED]);
+    assert_eq!(shown, false);
+    assert_eq!(system(xr::FormFactor::HEAD_MOUNTED_DISPLAY), xr::Result::SUCCESS);
+}
+
+#[test]
+fn each_eye_has_its_own_view() {
+    let app = App::with(xr::Version::new(1, 0, 0), &["XR_KHR_vulkan_enable2", "XR_KHR_visibility_mask"]);
+    app.run();
+    let view = app.space(xr::ReferenceSpaceType::VIEW).unwrap();
+    let quest = api("state", json!({}))["device"]["fov"].clone();
+    api("device", json!({ "settings": "right_fov_left=-44\nleft_eye_yaw=5\nright_eye_yaw=-5" }));
+    let info = xr::ViewLocateInfo {
+        ty: xr::ViewLocateInfo::TYPE,
+        next: std::ptr::null(),
+        view_configuration_type: xr::ViewConfigurationType::PRIMARY_STEREO,
+        display_time: app.frame().predicted_display_time,
+        space: view,
+    };
+    let state = api("state", json!({}));
+    let (mut flags, mut n): (xr::ViewState, u32) = (unsafe { std::mem::zeroed() }, 0);
+    let mut views: [xr::View; 2] = unsafe { std::mem::zeroed() };
+    let r = unsafe { crate::api::locate_views(app.session, &info, &mut flags, 2, &mut n, views.as_mut_ptr()) };
+    let mut masks = 0;
+    let mut buf: xr::EventDataBuffer = unsafe { std::mem::zeroed() };
+    while unsafe { crate::api::poll_event(app.instance, &mut buf) } == xr::Result::SUCCESS {
+        masks += (buf.ty == xr::StructureType::EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR) as usize;
+    }
+    api("device", json!({ "preset": "quest2" }));
+    assert_eq!((r, masks), (xr::Result::SUCCESS, 2));
+    // Half the turn about +Y (the head's own, in VIEW).
+    let half = 2.5f32.to_radians().sin();
+    for (v, y) in views.iter().zip([half, -half]) {
+        assert!((v.pose.orientation.y - y).abs() < 1e-5, "{:?}", v.pose.orientation);
+    }
+    assert!((views[1].fov.angle_left - -44f32.to_radians()).abs() < 1e-5);
+    assert!((views[1].fov.angle_right + views[0].fov.angle_left).abs() < 1e-6, "still the mirror image");
+    // The head looks straight ahead: /v1/state has the same turns.
+    for (e, y) in [half, -half].into_iter().enumerate() {
+        let got = state["session"]["user"]["eyes"][e]["orientation"][1].as_f64().unwrap() as f32;
+        assert!((got - y).abs() < 1e-5, "{got}");
+    }
+    assert_eq!(state["device"]["fov"][0], quest[0]);
+    assert!((state["device"]["fov"][1][0].as_f64().unwrap() as f32 - -44f32.to_radians()).abs() < 1e-5);
+}

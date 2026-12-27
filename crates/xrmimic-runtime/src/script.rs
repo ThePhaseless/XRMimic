@@ -16,7 +16,7 @@
 //! - the user: `head(#{position, yaw, pitch})`, `eyes(#{yaw, pitch})`,
 //!   `presence(bool)`, `controller("right", #{trigger: 0.7, a: true})`,
 //!   `release("right")`, `put("left", #{position, orientation} | ())`,
-//!   `session("IDLE")` (how far the session may go), `recenter()`,
+//!   `session("IDLE")` (how far the session may go, or `"RESTART"`), `recenter()`,
 //!   `hands(bool)`, `device("index" | "ipd_mm=70" | #{...})`, `set_user(#{...})`
 //!   (exact values, as recordings write them); over frames: `turn(#{yaw,
 //!   pitch}, frames)`, `walk([dx, dy, dz], frames)`;

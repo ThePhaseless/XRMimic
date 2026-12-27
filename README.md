@@ -109,7 +109,10 @@ agent such as Claude Code can test an app with it.
 ## Build
 
 Needs Rust (`rust-toolchain.toml` names the version; rustup fetches it) and
-Windows 10/11 with a D3D11 GPU.
+Windows 10/11 or Server 2022 with a D3D11 GPU. A virtual machine or a hosted CI
+runner without one works too: `xrGetD3D11GraphicsRequirementsKHR` names the first
+hardware adapter, or, when there is none, the first adapter Windows lists (its
+software one). Set `XRMIMIC_WINDOW=off` there, so that only the app draws.
 
 ```powershell
 cargo build --release --locked
@@ -603,6 +606,18 @@ back, as the headset's own menu or its sleep does, until `"FOCUSED"` lifts it:
 - `"LOSS_PENDING"`: the session is about to be lost, and stays so. A session
   the app creates after it starts without a limit.
 
+`"RESTART"` is a standby that ends by itself: the session goes STOPPING, and
+READY comes in the same `xrEndSession` call as IDLE. It needs a running session
+that has ended its first frame and has not been asked to exit; otherwise the
+request fails with 400. A session already IDLE in standby is woken with
+`"FOCUSED"`.
+
+The session's state changes before the request returns, and the app finds the
+events at its next `xrPollEvent`. A wait sent afterwards therefore does not see
+the states passed on the way: wait for the last one, or read `session.states` in
+`GET /v1/state`. With `xrmimic-server` the session follows at the app's next
+`xrPollEvent`, and `"RESTART"` is refused.
+
 A headset taken off and left to sleep is `presence(false)`, then
 `session("IDLE")`; `session("FOCUSED")` and `presence(true)` wake it.
 
@@ -690,6 +705,20 @@ on Linux as that file or
 `XRMIMIC_DEVICE=<preset>`. Size, refresh rate, name and controllers apply at the
 next Enter VR; field of view and the play area at once, IPD with the next
 frame.
+
+Some settings are not in the tab. They go in the file, or through
+`POST /v1/device` and a script's `device("...")`:
+
+| Key | Sets |
+| --- | --- |
+| `right_fov_left`, `right_fov_right`, `right_fov_up`, `right_fov_down` | the right eye's own angles, at once, in degrees with OpenXR's signs (left and down are negative). An angle that is not set mirrors the left eye's |
+| `left_eye_yaw`, `right_eye_yaw` | that eye's turn about the head's vertical axis, -45 to 45 degrees; positive turns left. Takes effect with the next frame, like the IPD |
+| `headset` | `0`: no headset is connected, and `xrGetSystem` returns `XR_ERROR_FORM_FACTOR_UNAVAILABLE`; `1` (default) connects it again. A running session goes on |
+
+The tab leaves them alone when you change something else. `preset=` clears
+them, so write them after it; so does changing to another preset in the tab.
+The chip of the preset already in use does not, nor does a script's
+`device("quest2")` on a Quest 2: use `device("preset=quest2")` there.
 
 **Extensions.** The list at the end of the tab (type to search it) sets which optional OpenXR
 extensions the runtime offers (the graphics binding and sandbox ones are always
@@ -907,11 +936,11 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 
 | Request | Does |
 | --- | --- |
-| `GET /v1/state` | the device (preset, name, eye size, refresh rates, eye height, field of view per eye, vendor id, the extensions offered); the newest session's state, its `limit` and the `states` it went through (`last_session`: those of the last one that ended), frame number, app, interaction profile and bindings, `dpad` (each dpad binding's directions), `presence` (the headset is worn), the user (`present`, head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim, grip and palm poses, inputs, whether it is put down, the keyboard's `active_hand`), haptics (see below), the clock, the `depth` (`upside_down`: read that way, `checked`: the window may turn it over), the `window` (its views, panel, tab, help, where the app's picture is) |
+| `GET /v1/state` | the device (preset, name, eye size, refresh rates, eye height, field of view per eye, vendor id, `headset` (one is connected), the extensions offered); the newest session's state, its `limit` and the `states` it went through (`last_session`: those of the last one that ended), frame number, app, interaction profile and bindings, `dpad` (each dpad binding's directions), `presence` (the headset is worn), the user (`present`, head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim, grip and palm poses, inputs, whether it is put down, the keyboard's `active_hand`), haptics (see below), the clock, the `depth` (`upside_down`: read that way, `checked`: the window may turn it over), the `window` (its views, panel, tab, help, where the app's picture is) |
 | `POST /v1/head` `{"position": [x, y, z], "yaw": r, "pitch": r}` | move and turn the head (STAGE, metres, radians; any subset) |
 | `POST /v1/eyes` `{"yaw": r, "pitch": r, "tracked": true}` | where the eyes look, relative to the head (radians; 0/0 is straight ahead; `XR_EXT_eye_gaze_interaction`), and whether the headset tracks them (any subset) |
 | `POST /v1/presence` `{"present": false}` | take the headset off (`true`: put it back on); the session goes VISIBLE while it is off (`XR_EXT_user_presence`) |
-| `POST /v1/session` `{"limit": "IDLE"}` | the furthest the session may go: `VISIBLE`, `SYNCHRONIZED`, `IDLE` (standby), `LOSS_PENDING`; `FOCUSED` lifts it |
+| `POST /v1/session` `{"limit": "IDLE"}` | the furthest the session may go, from now on: `VISIBLE`, `SYNCHRONIZED`, `IDLE` (standby), `LOSS_PENDING`; `FOCUSED` lifts it; `RESTART` stops the session and readies it again with `xrEndSession` (see [Session states](#session-states-standby-and-recentering)) |
 | `POST /v1/recenter` `{"stage": false}` | LOCAL and LOCAL_FLOOR (with `stage`, STAGE too) start under the head; the app gets the event, then the first frame that shows it |
 | `POST /v1/controller/left` or `/right` `{"input": {...}, "replace": false, "put": {...}}` | hold inputs (`trigger`, `squeeze`, `thumbstick: [x, y]`, `button_lower` (A/X), `button_upper` (B/Y), `menu`, touches, `trackpad`, `squeeze_force` and `trackpad_force` (Index; 0..1, `null`: as the grip or the pad's click has it), `curls: [5]`, `hand_hidden`, `disconnected`), added to what is held unless `replace`; `put`: an aim pose `{"position": [...], "orientation": [x, y, z, w]}` to put the controller down at, `null` to give it back to the head |
 | `POST /v1/hands` `{"on": true}` | put the controllers down (tracked hands) or pick them up |
@@ -1037,7 +1066,7 @@ so the same script on the same app sees the same frames every time.
 | Function | Does |
 | --- | --- |
 | `head(#{position: [x, y, z], yaw: r, pitch: r})`, `eyes(#{yaw, pitch, tracked})`, `presence(bool)` | the user, as the control API's `/v1/head`, `/v1/eyes`, `/v1/presence` |
-| `session("IDLE")`, `recenter()`, `recenter(#{stage: true})` | hold the session back (standby), recenter, as `/v1/session` and `/v1/recenter` |
+| `session("IDLE")`, `recenter()`, `recenter(#{stage: true})` | hold the session back (standby; `"RESTART"` stops it and readies it again), recenter, as `/v1/session` and `/v1/recenter` |
 | `controller("right", #{trigger: 0.7, a: true})`, `release("right")` | hold inputs on a controller (added to what is held; the names of `/v1/controller`, `hand_hidden` and `disconnected` among them), let go of all |
 | `put("left", #{position: [x, y, z], orientation: [x, y, z, w]})`, `put("left", ())` | put a controller down at an aim pose, give it back to the head |
 | `hands(bool)`, `device("index")` | tracked hands on / off; a device preset (nothing if it is already that one). What the session keeps until the next one is a line in the report's log |
@@ -1403,14 +1432,16 @@ python tests\clients.py               # the native clients below, each in every 
 node tools\smoke\smoke.mjs
 ```
 
-`.github/workflows/ci.yml` runs what needs no GPU. A test whose DLL or program is
+`.github/workflows/ci.yml` runs what needs no GPU, `tests/xrmimic_test.py` on
+a hosted `windows-2022` runner included. A test whose DLL or program is
 not built fails; two GPU tests in `cargo test` pass without a Vulkan GPU having
 checked nothing, and fail there with `XRMIMIC_REQUIRE_GPU=1`.
 
 `tests/xrmimic_test.py` checks every feature from Python with nothing but the
 standard library: `ctypes` loads `xrmimic_runtime.dll` the way the OpenXR
 loader does, makes a D3D11 device through `d3d11.dll`, and renders with plain
-clears and texture uploads; `unittest` runs 39 tests (about a minute and a half), each
+clears and texture uploads; `unittest` runs 40 tests (about a minute and a
+half; twice that on a hosted runner), each
 in its own process because XRMimic reads some settings once per process. They
 cover the API (extensions, properties, strings and paths, the session's states,
 reference spaces and STAGE bounds, swapchain formats and the errors a runtime
@@ -1418,7 +1449,9 @@ must give, what `xrEndFrame` refuses, captures of the newest frame only, frame
 pacing, time conversion, actions, suggested bindings, bound sources, haptics, the visibility mask's
 three meshes per eye and its change event, the EPIC field of view), the
 simulated head motion, a controller put down by itself, the Input tab, hands, a
-device preset and a play-area change, and in the window's snapshots:
+device preset and a play-area change, a headset without a window
+(`XRMIMIC_WINDOW=off`: captures, two unlike eyes, a restart, no headset), and in
+the window's snapshots:
 projection, quad (both eyes, one eye), cylinder, equirect and cube layers, both
 eyes in one array swapchain, MSAA colour and depth, the Depth and Centre
 views, reprojection with and without depth, depth-tested layers, the

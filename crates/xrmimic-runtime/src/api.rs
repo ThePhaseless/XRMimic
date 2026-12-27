@@ -317,8 +317,9 @@ pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::E
             // The Device tab changed the field of view: so did the visibility mask.
             let masks = session_has_extension(&rt, s, "XR_KHR_visibility_mask");
             let sd = rt.sessions.get_mut(&s).unwrap();
-            if sd.mask_fov != device.left_fov {
-                sd.mask_fov = device.left_fov;
+            let fov = [device.fov(0), device.fov(1)];
+            if sd.mask_fov != fov {
+                sd.mask_fov = fov;
                 let instance = sd.instance;
                 if masks {
                     for view in 0..2 {
@@ -467,6 +468,29 @@ fn refresh_state(rt: &mut Runtime, h: u64) {
     walk_to(rt, h, to);
 }
 
+/// The control API holds the newest session back (or lifts that): `limits` one
+/// after the other, each acted on here and now, with the app kept out until
+/// the last. More than one is a restart, and needs a session to stop.
+pub fn limit_session(control: &dyn headset::HeadsetControl, limits: &[SessionLimit]) -> Result<(), String> {
+    use xr::SessionState as S;
+    let mut rt = rt();
+    let newest = rt.sessions.keys().max().copied();
+    let stoppable = newest.is_some_and(|h| {
+        let s = &rt.sessions[&h];
+        !s.exit_requested && matches!(s.state, S::SYNCHRONIZED | S::VISIBLE | S::FOCUSED | S::STOPPING)
+    });
+    if limits.len() > 1 && !stoppable {
+        return Err("session: RESTART wants a running session that has ended its first frame and was not asked to exit, in this process (not in xrmimic-server)".into());
+    }
+    for limit in limits {
+        control.limit_session(*limit);
+        if let Some(h) = newest {
+            refresh_state(&mut rt, h);
+        }
+    }
+    Ok(())
+}
+
 /// The user recentered: the app hears that LOCAL, LOCAL_FLOOR or STAGE start
 /// elsewhere from display time `time` on. Returns the user from before that,
 /// for a frame shown earlier.
@@ -535,6 +559,13 @@ pub unsafe extern "system" fn get_system(
         }
         if (*info).form_factor != xr::FormFactor::HEAD_MOUNTED_DISPLAY {
             return xr::Result::ERROR_FORM_FACTOR_UNSUPPORTED;
+        }
+        if !headset::device().headset {
+            // (An app may poll for one.)
+            if crate::log::hit("no-headset") {
+                xlog!("xrGetSystem: no headset, the device settings have headset=0");
+            }
+            return xr::Result::ERROR_FORM_FACTOR_UNAVAILABLE;
         }
         *out = xr::SystemId::from_raw(SYSTEM_ID);
         xr::Result::SUCCESS
@@ -866,7 +897,7 @@ pub unsafe extern "system" fn create_session(
                 dpad: HashMap::new(),
                 presence: None,
                 stage_bounds: headset::device().play_area,
-                mask_fov: headset::device().left_fov,
+                mask_fov: [0, 1].map(|eye| headset::device().fov(eye)),
                 view_count: 2,
             },
         );

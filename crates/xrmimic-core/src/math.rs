@@ -419,9 +419,9 @@ pub fn focus_fov(context: Fov) -> Fov {
 }
 
 /// The camera of the headset window's centre view: halfway between the two
-/// eyes, looking where the left eye looks (the eyes share an orientation),
-/// and wide enough to cover both eyes' fields of view (each eye sees further
-/// to its own side).
+/// eyes, looking halfway between where they look, and wide enough to cover both
+/// eyes' fields of view (each eye sees further to its own side; an eye's own
+/// turn is not added).
 pub fn centre_eye(left: (&Pose, Fov), right: (&Pose, Fov)) -> (Pose, Fov) {
     let (a, b) = (left.0.position, right.0.position);
     let position = Vec3::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5);
@@ -431,7 +431,11 @@ pub fn centre_eye(left: (&Pose, Fov), right: (&Pose, Fov)) -> (Pose, Fov) {
         up: left.1.up.max(right.1.up),
         down: left.1.down.min(right.1.down),
     };
-    (Pose::new(left.0.orientation, position), fov)
+    let (q, r) = (left.0.orientation, right.0.orientation);
+    // (q and -q are the same turn: the sum wants the nearer one.)
+    let s = if q.x * r.x + q.y * r.y + q.z * r.z + q.w * r.w < 0.0 { -1.0 } else { 1.0 };
+    let between = Quat { x: q.x + s * r.x, y: q.y + s * r.y, z: q.z + s * r.z, w: q.w + s * r.w }.normalized();
+    (Pose::new(between, position), fov)
 }
 
 /// Multiply a column-major 4x4 by a point (w = 1) and return clip coordinates.
@@ -709,6 +713,13 @@ mod tests {
         assert_eq!(c.orientation, q);
         // Symmetric: each side is as wide as the eye on that side sees.
         assert_eq!((f.left, f.right, f.up, f.down), (-0.94, 0.94, 0.84, -0.87));
+        // Eyes turned outwards: straight ahead, whichever sign a quaternion has.
+        let turned = |yaw: f32| Quat::from_yaw_pitch_roll(0.3 + yaw, 0.0, 0.0);
+        let (l, o) = (Pose::new(turned(0.1), l.position), turned(-0.1));
+        for o in [o, Quat { x: -o.x, y: -o.y, z: -o.z, w: -o.w }] {
+            let (c, _) = centre_eye((&l, fl), (&Pose::new(o, r.position), fl.mirrored()));
+            assert!(close(c.orientation.rotate(Vec3::new(0.0, 0.0, -1.0)), q.rotate(Vec3::new(0.0, 0.0, -1.0))));
+        }
     }
 
     #[test]

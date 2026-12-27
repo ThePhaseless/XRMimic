@@ -1,5 +1,6 @@
-# What runs without a GPU. The picture checks (tests/xrmimic_test.py,
-# tests/clients.py, the Chrome scripts, tools/smoke) need one: python tests/all.py.
+# What runs without a GPU: tests/xrmimic_test.py on the runner's own display
+# adapter. tests/clients.py, the Chrome scripts and tools/smoke want a real
+# one: python tests/all.py.
 name: CI
 on:
   push:
@@ -20,13 +21,16 @@ jobs:
         env:
           CHROME: none
   windows:
-    runs-on: windows-latest
+    # Pinned: xrmimic_test.py depends on what this image's display adapter can do.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v5
       - run: cargo test --workspace --locked
       - run: python tests/runner_test.py
       - run: .\tools\package.ps1
         shell: powershell
+      # The packaged DLL, loaded and driven by a D3D11 app (test_no_window: without any window).
+      - run: python tests/xrmimic_test.py -v
   windows-from-linux:
     runs-on: ubuntu-24.04
     steps:

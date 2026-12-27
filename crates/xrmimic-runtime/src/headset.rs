@@ -555,10 +555,10 @@ fn wait_picture(asked: Receiver<Picture>, timeout: Duration, what: &str) -> Pict
 
 impl HeadsetControl for LocalControl {
     fn user(&self) -> SimState {
-        // The eyes at the device's IPD now.
-        let ipd = device().ipd;
+        // The eyes as the device has them now.
+        let device = device();
         let mut sim = self.sim.lock().unwrap();
-        sim.ipd = ipd;
+        (sim.ipd, sim.eye_yaw) = (device.ipd, device.eye_yaw);
         sim.clone()
     }
 

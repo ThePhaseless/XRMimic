@@ -29,8 +29,9 @@ controller put down apart from the head, the Input tab, hands
 change event, and in the window: the projection layer, quad (both eyes and
 one eye), cylinder, equirect and cube layers, the Depth view, the Centre
 view, reprojection with and without depth, depth-tested layers, the
-play-area boundary and the haptics bar; and through the API the visibility
-mask (XR_KHR_visibility_mask) and the view configuration's field of view
+play-area boundary and the haptics bar; a headset without a window
+(XRMIMIC_WINDOW=off); and through the API the visibility mask
+(XR_KHR_visibility_mask) and the view configuration's field of view
 (XR_EPIC_view_configuration_fov). Not covered here: Chrome (see
 tools/smoke/smoke.mjs), the runtime switch, the Linux/Vulkan backend.
 """
@@ -59,12 +60,12 @@ SERVER_EXE = os.path.join(os.path.dirname(DLL), 'xrmimic-server.exe')
 
 XR = dict(
     SUCCESS=0, TIMEOUT_EXPIRED=1, EVENT_UNAVAILABLE=4, SPACE_BOUNDS_UNAVAILABLE=7, SESSION_NOT_FOCUSED=8,
-    ERROR_VALIDATION_FAILURE=-1, ERROR_FEATURE_UNSUPPORTED=-8, ERROR_EXTENSION_NOT_PRESENT=-9,
+    ERROR_VALIDATION_FAILURE=-1, ERROR_RUNTIME_FAILURE=-2, ERROR_FEATURE_UNSUPPORTED=-8, ERROR_EXTENSION_NOT_PRESENT=-9,
     ERROR_SIZE_INSUFFICIENT=-11, ERROR_HANDLE_INVALID=-12, ERROR_SESSION_NOT_RUNNING=-16,
     ERROR_PATH_FORMAT_INVALID=-21, ERROR_PATH_UNSUPPORTED=-22, ERROR_LAYER_INVALID=-23, ERROR_LAYER_LIMIT_EXCEEDED=-24,
     ERROR_SWAPCHAIN_RECT_INVALID=-25, ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED=-26, ERROR_TIME_INVALID=-30, ERROR_POSE_INVALID=-39,
     ERROR_ACTION_TYPE_MISMATCH=-27, ERROR_SESSION_NOT_STOPPING=-29, ERROR_REFERENCE_SPACE_UNSUPPORTED=-31,
-    ERROR_CALL_ORDER_INVALID=-37, ERROR_ACTIONSET_NOT_ATTACHED=-46, ERROR_ACTIONSETS_ALREADY_ATTACHED=-47,
+    ERROR_FORM_FACTOR_UNAVAILABLE=-35, ERROR_CALL_ORDER_INVALID=-37, ERROR_ACTIONSET_NOT_ATTACHED=-46, ERROR_ACTIONSETS_ALREADY_ATTACHED=-47,
     ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED=-41,
 )
 RESULT_NAME = {v: k for k, v in XR.items()}
@@ -847,6 +848,9 @@ def s_audio():
     check(app.create_instance(), 'xrCreateInstance')
     out = ctypes.create_unicode_buffer(128)
     r = app.f('xrGetAudioOutputDeviceGuidOculus')(app.instance, out)
+    if ctypes.windll.winmm.waveOutGetNumDevs() == 0:  # as on a hosted CI runner
+        c.eq('no speakers here: a runtime failure', RESULT_NAME.get(r, r), 'ERROR_RUNTIME_FAILURE')
+        return c
     c.eq('output device found', RESULT_NAME.get(r, r), 'SUCCESS')
     # A Windows endpoint id: {0.0.0.00000000}.{guid} for render devices.
     c.ok('output is a render endpoint id', out.value.startswith('{0.0.0.'), out.value)
@@ -940,7 +944,8 @@ def s_api():
     c.eq('4x MSAA colour swapchain', make(sampleCount=4), 'SUCCESS')
     c.eq('4x MSAA depth swapchain', make(sampleCount=4, format=D32_FLOAT, usageFlags=USAGE_DEPTH), 'SUCCESS')
     c.eq('cube swapchain', make(faceCount=6), 'SUCCESS')
-    c.eq('16x MSAA refused', make(sampleCount=16), 'ERROR_FEATURE_UNSUPPORTED')
+    # (D3D11 has no more than 32; 16 is up to the adapter, and Windows' software one has it.)
+    c.eq('64x MSAA refused', make(sampleCount=64), 'ERROR_FEATURE_UNSUPPORTED')
     c.eq('MSAA cube refused', make(sampleCount=4, faceCount=6), 'ERROR_FEATURE_UNSUPPORTED')
     c.eq('unknown format refused', make(format=2), 'ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED')
     sc = Swapchain(app, 64, 64)
@@ -2389,6 +2394,59 @@ def s_restart():
 
 
 @scenario
+def s_no_window():
+    """XRMIMIC_WINDOW=off, as on a machine without a GPU: no window, and the eye captures, a device
+    file with two unlike eyes, a restart and a missing headset work."""
+    c = Checks()
+    app = App()
+    app.start()
+    ctl = Control()
+    eyes = eye_swapchains(app)
+
+    def render(i, views, fs):
+        paint_eyes(app, eyes, [RED, GREEN])
+        return [app.projection(eyes, views)]
+    app.run(render, frames=20)
+    sess = ctl.get('/v1/state')[1]['session']
+    c.eq('focused', sess['state'], 'FOCUSED')
+    window = sess['window'] or {}
+    c.ok('no window', window.get('window') is False and 'XRMIMIC_WINDOW=off' in (window.get('error') or ''), window)
+    w = Background(lambda: ctl.get('/v1/capture/eyes?format=bmp', raw=True))
+    frames_until(app, render, w.done)
+    w.thread.join()
+    st, bmp = w.result
+    c.eq('eye capture: 200', st, 200)
+    if st == 200:
+        path = os.path.join(os.getcwd(), 'eyes.bmp')
+        with open(path, 'wb') as fh:
+            fh.write(bmp)
+        ew, eh, epx = read_bmp(path)
+        c.colour('eye capture: left eye', epx(ew // 4, eh // 2), rgb(RED))
+        c.colour('eye capture: right eye', epx(3 * ew // 4, eh // 2), rgb(GREEN))
+    c.eq('no window to capture', ctl.get('/v1/capture/window')[0], 504)
+    # The device file: each eye turned 5 degrees outwards, one angle of the right eye its own.
+    for e, turn in ((0, 5.0), (1, -5.0)):
+        for what, y in (('xrLocateViews', app.last_views[e][0].orientation.y), ('state', sess['user']['eyes'][e]['orientation'][1])):
+            c.near(f'eye {e} turned ({what})', math.degrees(2 * math.asin(y)), turn, 0.01)
+    fov = app.last_views[1][1]
+    c.near('right eye: its own left angle', math.degrees(fov.left), -44.0, 0.01)
+    c.near('right eye: the rest mirrors the left', math.degrees(fov.right), 52.0, 0.01)
+    # A restart: stopped before the app calls anything, ready with xrEndSession.
+    c.eq('restart', ctl.post('/v1/session', {'limit': 'RESTART'})[0], 200)
+    c.eq('stopping at once', ctl.get('/v1/state')[1]['session']['state'], 'STOPPING')
+    check(app.f('xrEndSession')(app.session), 'xrEndSession')
+    c.eq('ready with xrEndSession', ctl.get('/v1/state')[1]['session']['state'], 'READY')
+    app.poll()
+    c.eq('the events', [e[1] for e in app.events if e[0] == 'state'][-5:], ['VISIBLE', 'SYNCHRONIZED', 'STOPPING', 'IDLE', 'READY'])
+    c.eq('the headset unplugged', ctl.post('/v1/device', {'settings': 'headset=0'})[0], 200)
+    r = app.f('xrGetSystem')(app.instance, byref(SystemGetInfo(formFactor=1)), byref(c_uint64()))
+    c.eq('no system without it', RESULT_NAME.get(r, r), 'ERROR_FORM_FACTOR_UNAVAILABLE')
+    app.f('xrDestroySession')(app.session)
+    app.f('xrDestroyInstance')(app.instance)
+    return c
+
+
+@scenario
 def s_dpad():
     """XR_EXT_dpad_binding over XR_KHR_binding_modification: validation, a thumbstick
     pushed up past the threshold, held over the release threshold, let go under it;
@@ -2715,10 +2773,14 @@ TESTS = {
     'palm_pose': ('palm_pose', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'user_presence': ('user_presence', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'restart': ('restart', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
+    'no_window': ('no_window', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_WINDOW': 'off',
+                                'XRMIMIC_PY_DEVICE': 'left_eye_yaw=5 right_eye_yaw=-5 right_fov_left=-44'}, False),
     'dpad': ('dpad', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'action_set_priority': ('action_set_priority', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'script_api': ('script_api', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
 }
+if SERVER_MODE:
+    del TESTS['no_window']  # xrmimic-server on Windows always has its window, and RESTART is not for it
 
 
 def child(test):
@@ -2737,11 +2799,14 @@ def child(test):
         env['XRMIMIC_TEST_SNAPSHOT'] = os.path.join(work, 'window.bmp')
     else:
         env['XRMIMIC_HIDDEN'] = '1'
+    settings = env.get('XRMIMIC_PY_DEVICE', '').split()
     if env.get('XRMIMIC_PY_PLAY_AREA'):
-        # The device's play area through a settings file (as the Device tab saves it).
+        settings.append(f'play_area_m={env["XRMIMIC_PY_PLAY_AREA"]}')
+    if settings:
+        # The device through a settings file (as the Device tab saves it).
         dev = os.path.join(work, 'device.ini')
         with open(dev, 'w') as fh:
-            fh.write(f'play_area_m={env["XRMIMIC_PY_PLAY_AREA"]}\n')
+            fh.write('\n'.join(settings) + '\n')
         env['XRMIMIC_DEVICE_FILE'] = dev
     server = None
     if SERVER_MODE:

@@ -50,7 +50,7 @@ pub use unix::{connect, Stream};
 pub mod unix;
 
 /// Bumped when a message changes shape.
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 
 /// What a connection is for: requests and their replies, the server's pushes,
 /// or a session's waits for a frame (requests too, but held ones hold up no other).

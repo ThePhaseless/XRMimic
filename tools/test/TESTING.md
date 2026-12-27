@@ -209,7 +209,7 @@ expect(p[0] > 200 && p[1] > 200, "the menu's white panel is in front of the user
 | `walk([dx, dy, dz], n)` | move the head by that much (STAGE metres), over `n` frames |
 | `eyes(#{yaw: r, pitch: r})` | where the eyes look, relative to the head (`XR_EXT_eye_gaze_interaction`); `eyes(#{tracked: false})` loses the gaze until `tracked: true` |
 | `presence(false)` | take the headset off: the session goes VISIBLE (WebXR: `visible-blurred`), actions read inactive and action spaces are not located. `presence(true)` puts it back |
-| `session("IDLE")` | hold the session at most at that state: `VISIBLE` (no focus), `SYNCHRONIZED` (hidden), `IDLE` (standby: it stops, and is READY again only when lifted), `LOSS_PENDING`. `session("FOCUSED")` lifts it |
+| `session("IDLE")` | hold the session at most at that state: `VISIBLE` (no focus), `SYNCHRONIZED` (hidden), `IDLE` (standby: it stops, and is READY again only when lifted), `LOSS_PENDING`. `session("FOCUSED")` lifts it. `session("RESTART")` stops a running session and makes it READY again as soon as the app has ended it (an error with `--server`). The state changes at once (with `--server`, at the app's next `xrPollEvent`): wait for the last state, not for one on the way |
 | `recenter()` | recenter as from the headset's menu: the app is told, and a frame later LOCAL starts under the head (`frames(2)` shows it); `recenter(#{stage: true})` moves STAGE too |
 | `set_user(#{...})` | set everything exactly (what recordings write) |
 
@@ -231,7 +231,7 @@ expect(p[0] > 200 && p[1] > 200, "the menu's white panel is in front of the user
 | Function | Does |
 | --- | --- |
 | `device("index")` | switch to a headset preset. FOV and IPD change at once; the new resolution is reported at once, but an app usually reads it only at its next session; refresh rate and controllers change at the next session (the report's log says so). To test an app on another headset, start it with `--device preset=index` |
-| `device("ipd_mm=70")`, `device(#{eye_width: 1600})` | device settings (a bad key is an error that names it) |
+| `device("ipd_mm=70")`, `device(#{eye_width: 1600})` | device settings (a bad key is an error that names it). `headset=0`: no headset, `xrGetSystem` fails; `right_fov_left`, `left_eye_yaw` and so on make the eyes unlike (README, Device tab) |
 | `key("w", true)`, `press("h")`, `release_keys()` | the headset window's keys, as if typed on it |
 | `drag("look", dx, dy)`, `wheel(n)` | a mouse drag (`look`, `pan`, `hand`, `hand_turn`) or wheel notches on the window |
 | `views(#{depth: true})`, `window(#{panel: true, tab: "calls"})` | what the window shows |

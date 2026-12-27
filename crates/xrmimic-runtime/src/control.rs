@@ -18,7 +18,7 @@
 //! | `POST /v1/head` `{position?, yaw?, pitch?}` | move and turn the head (STAGE, metres and radians) |
 //! | `POST /v1/eyes` `{yaw?, pitch?, tracked?}` | where the eyes look, relative to the head (radians; XR_EXT_eye_gaze_interaction), and whether the headset sees them |
 //! | `POST /v1/presence` `{present}` | put the headset on or take it off (XR_EXT_user_presence; off: FOCUSED becomes VISIBLE) |
-//! | `POST /v1/session` `{limit}` | the furthest the session may go: `VISIBLE`, `SYNCHRONIZED`, `IDLE` (standby), `LOSS_PENDING`; `FOCUSED` lifts it |
+//! | `POST /v1/session` `{limit}` | the furthest the session may go, from now on (with xrmimic-server: from the app's next call): `VISIBLE`, `SYNCHRONIZED`, `IDLE` (standby), `LOSS_PENDING`; `FOCUSED` lifts it. `RESTART`: standby, lifted already when the app calls xrEndSession, which readies the session again |
 //! | `POST /v1/recenter` `{stage?}` | LOCAL and LOCAL_FLOOR (with `stage`, STAGE too) start under the head: the app gets the event, then the first frame that shows it |
 //! | `POST /v1/controller/{left,right}` `{input?, replace?, put?}` | hold inputs on a controller (merged into what is held unless `replace`); `put`: an aim pose `{position, orientation?}` to put it down at, or `null` to give it back to the head |
 //! | `POST /v1/hands` `{on}` | put the controllers down (tracked hands) or pick them up |
@@ -287,10 +287,10 @@ pub fn call(op: &str, body: &Value) -> ApiResult {
         "session" => with_user(|c| {
             known(body, &["limit"])?;
             let name = body["limit"].as_str().unwrap_or("");
-            let (name, limit) = LIMITS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).ok_or_else(|| {
+            let (name, limits) = LIMITS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).ok_or_else(|| {
                 format!("session: {{\"limit\": one of {}}}", LIMITS.map(|(n, _)| n).join(", "))
             })?;
-            c.limit_session(*limit);
+            crate::api::limit_session(c, limits)?;
             Ok(json!({ "ok": true, "limit": name }))
         }),
         "recenter" => with_user(|c| {
@@ -333,13 +333,15 @@ pub fn call(op: &str, body: &Value) -> ApiResult {
     }
 }
 
-/// How far `POST /v1/session` lets a session go.
-const LIMITS: [(&str, SessionLimit); 5] = [
-    ("FOCUSED", SessionLimit::Focused),
-    ("VISIBLE", SessionLimit::Visible),
-    ("SYNCHRONIZED", SessionLimit::Synchronized),
-    ("IDLE", SessionLimit::Idle),
-    ("LOSS_PENDING", SessionLimit::LossPending),
+/// How far `POST /v1/session` lets a session go. RESTART: standby, lifted
+/// before the app has ended its session, so READY comes with xrEndSession.
+const LIMITS: [(&str, &[SessionLimit]); 6] = [
+    ("FOCUSED", &[SessionLimit::Focused]),
+    ("VISIBLE", &[SessionLimit::Visible]),
+    ("SYNCHRONIZED", &[SessionLimit::Synchronized]),
+    ("IDLE", &[SessionLimit::Idle]),
+    ("LOSS_PENDING", &[SessionLimit::LossPending]),
+    ("RESTART", &[SessionLimit::Idle, SessionLimit::Focused]),
 ];
 
 /// "left" or "right" to a hand index.
@@ -955,6 +957,7 @@ pub fn state() -> Value {
         "ipd": d.ipd, "eye_size": [d.eye_width, d.eye_height], "eye_height_m": d.eye_height_m,
         "fov": [fov(d.fov(0)), fov(d.fov(1))], "vendor_id": d.vendor_id,
         "play_area": d.play_area, "controllers": d.controllers, "extensions": d.extensions,
+        "headset": d.headset,
     });
     let last_session = match &*ENDED.lock().unwrap() {
         (0, _) => Value::Null,
@@ -1031,7 +1034,7 @@ pub fn state() -> Value {
             "frames_shown": info.shown, "app": info.app, "profile": info.profile, "bound": bound,
             "hands": control.hands(),
             "presence": user.user_present,
-            "limit": LIMITS.iter().find(|(_, l)| *l == user.session_limit).map(|(n, _)| n),
+            "limit": LIMITS.iter().find(|(_, l)| **l == [user.session_limit]).map(|(n, _)| n),
             "states": control.states(),
             "dpad": dpad,
             "window": control.window_state(),

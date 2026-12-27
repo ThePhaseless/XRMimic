@@ -5,6 +5,7 @@ Standard library only (Python 3.9+). Nothing system-wide changes: the app (or
 Chrome) finds XRMimic through XR_RUNTIME_JSON, never the system's runtime.
 
     python xrmimic-test.py app  test.rhai -- C:\\Game\\Game.exe -vr     a native OpenXR app
+    python xrmimic-test.py app  test.rhai --wine -- proton run Game.exe  a Windows app through Wine or Proton (Linux)
     python xrmimic-test.py web  test.rhai http://localhost:8080/        a WebXR page in Chrome
     python xrmimic-test.py web  test.rhai index.html --serve C:\\site    a folder served on localhost
 
@@ -24,6 +25,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -32,19 +34,24 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 WINDOWS = sys.platform == 'win32'
 EXE = '.exe' if WINDOWS else ''
-LIB = 'xrmimic_runtime.dll' if WINDOWS else 'libxrmimic_runtime.so'
+DLL = 'xrmimic_runtime.dll'
+LIB = DLL if WINDOWS else 'libxrmimic_runtime.so'
 # What the runtime ends a process with whose app is still there 15 s after a script that passed.
 NOT_QUIT = 4
 
-# Where the runtime and the server are: the package's folder (this file in
-# its test\ folder), or a checkout's target\release (tools\test in it).
-_TARGET = os.environ.get('CARGO_TARGET_DIR') or os.path.join(HERE, '..', '..', 'target')
-for _d in (os.environ.get('XRMIMIC_BIN', ''), os.path.dirname(HERE), HERE, os.path.join(_TARGET, 'release')):
-    if os.path.isfile(os.path.join(_d, LIB)):
-        BIN = os.path.abspath(_d)
-        break
-else:
-    BIN = None
+
+def folder_of(lib):
+    """Where the runtime and the server are: XRMIMIC_BIN, the package's folder
+    (this file in its test\\ folder), or a checkout's build (tools\\test in it)."""
+    target = os.environ.get('CARGO_TARGET_DIR') or os.path.join(HERE, '..', '..', 'target')
+    for d in (os.environ.get('XRMIMIC_BIN', ''), os.path.dirname(HERE), HERE, os.path.join(target, 'release'),
+              os.path.join(target, 'x86_64-pc-windows-gnu', 'release')):
+        if os.path.isfile(os.path.join(d, lib)):
+            return os.path.abspath(d)
+    return None
+
+
+BIN = folder_of(LIB)
 sys.path[:0] = [HERE, os.path.join(HERE, '..', '..', 'tests')]
 
 # The Chrome driver (DevTools over a WebSocket, Chrome's processes ended by PID).
@@ -73,7 +80,7 @@ def prepare(args):
     name = os.path.splitext(os.path.basename(script))[0]
     out = os.path.abspath(args.out or os.path.join(os.path.dirname(script), 'xrmimic-out', name))
     os.makedirs(out, exist_ok=True)
-    for f in ('report.json', 'page.json'):
+    for f in ('report.json', 'page.json', 'server.log'):
         if os.path.exists(os.path.join(out, f)):
             os.remove(os.path.join(out, f))
     shutil.copy(script, os.path.join(out, name + '.rhai'))
@@ -96,7 +103,7 @@ def environment(args, out):
         env['XRMIMIC_HIDDEN'] = '1'
     with open(env['XRMIMIC_DEVICE_FILE'], 'w', encoding='utf-8') as fh:
         fh.write(''.join(v + '\n' for v in args.device))
-    if not WINDOWS:
+    if not WINDOWS and LIB != DLL:
         env['XDG_CONFIG_HOME'] = os.path.join(out, 'config')
         env.setdefault('XDG_RUNTIME_DIR', out)
     for kv in args.env:
@@ -105,11 +112,36 @@ def environment(args, out):
     return env
 
 
-def manifest(out):
+def wine_path(path):
+    """Wine shows Linux's / as drive Z:."""
+    return 'Z:' + path.replace('/', '\\')
+
+
+def wine_env(env):
+    """`env` with the paths XRMimic and the OpenXR loader read as Wine names them."""
+    return {k: wine_path(v) if v.startswith('/') and (k.startswith('XRMIMIC_') or k == 'XR_RUNTIME_JSON') else v
+            for k, v in env.items()}
+
+
+def stop_wine(report):
+    """End what a Wine run left: its processes are no children of the one
+    started here, but all have its environment, `report` in it."""
+    mark = f'XRMIMIC_SCRIPT_REPORT={wine_path(report)}\0'.encode()
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            with open(f'/proc/{pid}/environ', 'rb') as fh:
+                if mark in fh.read():
+                    os.kill(int(pid), signal.SIGKILL)
+        except OSError:
+            pass  # gone, or another user's
+
+
+def manifest(out, wine=False):
     path = os.path.join(out, 'xrmimic.json')
+    lib = os.path.join(BIN, LIB)
     with open(path, 'w', encoding='utf-8') as fh:
         json.dump({'file_format_version': '1.0.0',
-                   'runtime': {'name': 'XRMimic', 'library_path': os.path.join(BIN, LIB)}}, fh)
+                   'runtime': {'name': 'XRMimic', 'library_path': wine_path(lib) if wine else lib}}, fh)
     return path
 
 
@@ -117,7 +149,7 @@ def server(env, scripting, out, pipe):
     srv_env = dict(env, XRMIMIC_SERVER_PIPE=pipe, XRMIMIC_LOG=os.path.join(out, 'server.log'), **scripting)
     srv = subprocess.Popen([os.path.join(BIN, 'xrmimic-server' + EXE)], env=srv_env, cwd=out,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(0.3)
+    webxr_chrome.wait_server(srv, srv_env['XRMIMIC_LOG'])
     return srv
 
 
@@ -129,7 +161,7 @@ def stop(proc):
 
 def run_app(args, name, out):
     env = environment(args, out)
-    env['XR_RUNTIME_JSON'] = manifest(out)
+    env['XR_RUNTIME_JSON'] = manifest(out, args.wine)
     report = os.path.join(out, 'report.json')
     scripting = {'XRMIMIC_SCRIPT': os.path.join(out, name + '.rhai'), 'XRMIMIC_SCRIPT_REPORT': report,
                  'XRMIMIC_SCRIPT_EXIT': '1'}
@@ -141,6 +173,8 @@ def run_app(args, name, out):
         app_env.update({'XRMIMIC_SERVER': 'local', 'XRMIMIC_SERVER_PIPE': pipe})
     else:
         app_env.update(scripting)
+    if args.wine:
+        app_env = wine_env(app_env)
     why = ''
     started = time.monotonic()
     try:
@@ -157,6 +191,8 @@ def run_app(args, name, out):
                     break
                 time.sleep(0.1)
             stop(app)
+            if args.wine and why:
+                stop_wine(report)
         code = app.returncode
         # With --server the script ends the server (once the app is gone), so
         # the server has the exit code; one still there is ended below.
@@ -238,7 +274,6 @@ def run_web(args, name, out):
             time.sleep(0.1)
         if srv.poll() is not None and not why and not os.path.exists(report):
             why = f'the server ended (exit code {srv.returncode}) without a report'
-        time.sleep(0.2)
         for js in args.page_expect:
             if not why and not browser.wait_for(js, 5):
                 why = f'the page: {js} is not true'
@@ -306,6 +341,8 @@ def main():
     a = sub.add_parser('app', help='a native OpenXR app')
     common(a)
     a.add_argument('--server', action='store_true', help='the headset (and the script) in xrmimic-server')
+    a.add_argument('--wine', action='store_true',
+                   help='Linux: the app is a Windows program started through Wine or Proton (uses xrmimic_runtime.dll)')
     a.add_argument('--cwd', help="the app's working folder (default: the output folder)")
     # The app and its arguments come after "--" (taken off before parsing).
 
@@ -330,6 +367,11 @@ def main():
         argv, command = argv[:i], argv[i + 1:]
     args = ap.parse_args(argv)
     args.command = command
+    if args.mode == 'app' and args.wine:
+        if WINDOWS or args.server:
+            fail('--wine is for Linux, without --server')
+        global LIB, BIN
+        LIB, BIN = DLL, folder_of(DLL)
     if BIN is None:
         fail(f'{LIB} not found next to this tool or in target/release')
     if args.mode == 'app' and not args.command:

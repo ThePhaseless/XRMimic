@@ -62,6 +62,9 @@ cd <XRMimic package>\test
 python xrmimic-test.py app examples\smoke.rhai -- "C:\Builds\MyGame\MyGame.exe"
 python xrmimic-test.py app examples\smoke.rhai -- "C:\UE\Engine\Binaries\Win64\UnrealEditor.exe" "C:\Proj\My.uproject" -game -vr -d3d11
 
+# On Linux, a Windows app through Wine or Proton (XRMIMIC_BIN: the folder of xrmimic_runtime.dll)
+XRMIMIC_BIN=~/XRMimic python3 xrmimic-test.py app examples/smoke.rhai --wine -- proton run ~/MyGame/MyGame.exe
+
 # A WebXR page: a URL already served, or a folder this tool serves on localhost
 python xrmimic-test.py web examples\smoke.rhai http://localhost:5173/
 python xrmimic-test.py web examples\smoke.rhai index.html --serve C:\src\my-webxr-app\dist
@@ -111,6 +114,7 @@ to the script. It holds:
 | `--timeout 300` | seconds for the whole run (default 180; a big Unreal project's first start can take longer) |
 | `--window` | show the headset window (and Chrome) while it runs |
 | `app --server` | run the headset in `xrmimic-server` instead of inside the app's process (what Chrome always uses) |
+| `app --wine` | Linux: the app is a Windows program started through Wine or Proton; the runtime is the Windows DLL |
 | `app --cwd DIR` | the app's working folder |
 | `web --enter "JS"` | JS that starts the XR session and returns true (default: click the button whose text says Enter VR / Start VR / VR) |
 | `web --hand-tracking` | grant WebXR's hand-tracking permission (the page must also ask for the `hand-tracking` feature) |

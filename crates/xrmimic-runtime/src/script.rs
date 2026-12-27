@@ -118,7 +118,9 @@ pub fn session_started() {
             finish(&report);
             if let Some(out) = std::env::var_os("XRMIMIC_SCRIPT_REPORT").filter(|v| !v.is_empty()) {
                 let text = serde_json::to_string_pretty(&report).unwrap_or_default();
-                if let Err(e) = std::fs::write(&out, text) {
+                // Runners take the file's appearance as the end: it appears whole.
+                let part = Path::new(&out).with_extension("part");
+                if let Err(e) = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &out)) {
                     xlog!("script: cannot write the report to {}: {e}", Path::new(&out).display());
                 }
             }

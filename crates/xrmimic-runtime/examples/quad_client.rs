@@ -821,15 +821,15 @@ unsafe fn run() -> i32 {
         let o = 54 + ((y * w + x) * 4) as usize;
         [b[o + 2], b[o + 1], b[o]]
     };
-    // The view sits under the 34 px toolbar, letterboxed to the frame's aspect.
-    let (vx, vy, vw0, vh0) = (0.0f32, 34.0f32, w as f32, (h - 34) as f32);
+    // The view fills the window, letterboxed to the frame's aspect.
+    let (vw0, vh0) = (w as f32, h as f32);
     let aspect = (eye_w * 2) as f32 / eye_h as f32;
     let (mut vw, mut vh) = (vw0, vw0 / aspect);
     if vh > vh0 {
         vh = vh0;
         vw = vh0 * aspect;
     }
-    let (x0, y0) = (vx + (vw0 - vw) * 0.5, vy + (vh0 - vh) * 0.5);
+    let (x0, y0) = ((vw0 - vw) * 0.5, (vh0 - vh) * 0.5);
     let eye_pose = |e: usize| {
         let p = last_views[e].pose;
         Pose::new(
@@ -896,7 +896,7 @@ unsafe fn run() -> i32 {
             ch = vh0;
             cw = vh0 * aspect;
         }
-        let (cx0, cy0) = (vx + (vw0 - cw) * 0.5, vy + (vh0 - ch) * 0.5);
+        let (cx0, cy0) = ((vw0 - cw) * 0.5, (vh0 - ch) * 0.5);
         let on_centre = |p: Vec3| {
             let l = c.inverse().transform_point(p);
             let (tx, ty) = (l.x / -l.z, l.y / -l.z);

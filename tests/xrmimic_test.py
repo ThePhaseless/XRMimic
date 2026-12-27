@@ -39,6 +39,7 @@ import ctypes
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2044,7 +2045,9 @@ def s_stepped():
             i += 1
     t = threading.Thread(target=loop)
     t.start()
-    time.sleep(0.2)
+    f = ctl.get('/v1/state')[1]['session']['frame']
+    st, _ = ctl.get(f'/v1/wait?frame={f + 5}&timeout_ms=10000')
+    c.ok('the frame loop runs', st == 200, st)
     ctl.post('/v1/clock', {'paused': True})
     time.sleep(0.2)
     f0 = ctl.get('/v1/state')[1]['session']['frame']
@@ -2057,7 +2060,7 @@ def s_stepped():
     f2 = ctl.get('/v1/state')[1]['session']['frame']
     c.ok('still paused after the steps', f2 - r['frame'] <= 1, (r['frame'], f2))
     ctl.post('/v1/clock', {'paused': False})
-    time.sleep(0.3)
+    ctl.get(f'/v1/wait?frame={f2 + 11}&timeout_ms=10000')
     f3 = ctl.get('/v1/state')[1]['session']['frame']
     c.ok('resumed: frames run again', f3 - f2 > 10, (f2, f3))
     stop.set()
@@ -2766,9 +2769,9 @@ class XRMimicTest(unittest.TestCase):
         if sys.platform != 'win32':
             raise unittest.SkipTest('XRMimic\'s D3D11 runtime: Windows only')
         if not os.path.exists(DLL):
-            raise unittest.SkipTest(f'{DLL} not built (cargo build --release)')
+            raise FileNotFoundError(f'{DLL} not built (cargo build --release)')
         if SERVER_MODE and not os.path.exists(SERVER_EXE):
-            raise unittest.SkipTest(f'{SERVER_EXE} not built (cargo build --release -p xrmimic-server)')
+            raise FileNotFoundError(f'{SERVER_EXE} not built (cargo build --release -p xrmimic-server)')
 
 
 def _make(test):
@@ -2782,6 +2785,7 @@ def _make(test):
                 print(f'  {"ok  " if good else "FAIL"} {what}: {got} (want {want})')
         self.assertTrue(out['checks'], f'{test}: no checks ran')
         self.assertFalse(failed, f'{test}: ' + '; '.join(f'{w}: got {g}, want {x}' for w, _, g, x in failed) + f' (work folder {work})')
+        shutil.rmtree(work, ignore_errors=True)
     t.__doc__ = (SCENARIOS[TESTS[test][0]].__doc__ or '').strip().splitlines()[0]
     return t
 
@@ -2840,10 +2844,19 @@ class DemoScriptTest(unittest.TestCase):
         if sys.platform != 'win32':
             raise unittest.SkipTest('the demo is D3D11: Windows only')
         if not os.path.exists(DEMO):
-            raise unittest.SkipTest(f'{DEMO} not built (cargo build --release --examples)')
+            raise FileNotFoundError(f'{DEMO} not built (cargo build --release --examples)')
+
+    def setUp(self):
+        self.made = []
 
     def work(self, tag):
-        return tempfile.mkdtemp(prefix=f'xrmimic-demo-{tag}-')
+        self.made.append(tempfile.mkdtemp(prefix=f'xrmimic-demo-{tag}-'))
+        return self.made[-1]
+
+    def clean(self):
+        """The last line of a test: a failed one keeps its folders."""
+        for d in self.made:
+            shutil.rmtree(d, ignore_errors=True)
 
     def test_script_passes(self):
         """A script turns the head and pulls the trigger on the demo; the report passes, exit code 0."""
@@ -2854,6 +2867,7 @@ class DemoScriptTest(unittest.TestCase):
         self.assertEqual(r['frames'], 39, 'the frame that brings FOCUSED, then every frame the script stepped, and no other')
         self.assertTrue(os.path.getsize(os.path.join(work, 'eyes.png')) > 1000)
         self.assertEqual(code, 0)
+        self.clean()
 
     def test_script_fails(self):
         """A failing check gives a failing report (with its frame) and exit code 1."""
@@ -2867,6 +2881,7 @@ class DemoScriptTest(unittest.TestCase):
         self.assertIs(r.get('passed'), False, r)
         self.assertIn('line 2', r.get('error') or '')
         self.assertEqual(code, 1)
+        self.clean()
 
     def test_record_replay(self):
         """The demo recorded while it runs freely, then replayed twice: identical eye captures."""
@@ -2922,6 +2937,7 @@ class DemoScriptTest(unittest.TestCase):
         self.assertNotEqual(shots[0][0], shots[0][1], 'the head moved between the two captures')
         self.assertEqual(shots[0][0], shots[1][0], 'the middle captures of both replays are identical')
         self.assertEqual(shots[0][1], shots[1][1], 'the end captures of both replays are identical')
+        self.clean()
 
 
 if __name__ == '__main__':

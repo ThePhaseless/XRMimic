@@ -75,7 +75,9 @@ PACKAGES`, read and execute), which WebXR in Chrome needs. It lists the runtimes
 from `AvailableRuntimes` (both registry views), SteamVR and the `xrmimic.json`
 beside it; a runtime whose DLL is missing is shown but cannot be made active.
 From a script: `xrmimic-select.exe --list`, `--set <manifest>` (it asks for
-approval itself) and `--restore`.
+approval itself) and `--restore`. Before you delete the folder, run `--unset`:
+it takes XRMimic off the system, and when XRMimic is the active runtime, makes
+the one before it active again.
 
 **Only for one app.** To leave the system's runtime alone, the package's
 scripts run a single app on XRMimic through `XR_RUNTIME_JSON`, from that
@@ -89,7 +91,7 @@ folder in PowerShell:
 Or set `XR_RUNTIME_JSON` to the package's `xrmimic.json` in the environment an
 app starts from. If PowerShell refuses the scripts, run
 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
-`tools\package.ps1` builds the package from a checkout.
+`tools\package.ps1` builds the package from a checkout (it needs Python).
 
 **Testing your app.** The package's `test\xrmimic-test.py` runs an OpenXR app,
 or a WebXR page in Chrome, under a test script and prints PASS or FAIL. It is
@@ -106,15 +108,38 @@ agent such as Claude Code can test an app with it.
 
 ## Build
 
-Needs Rust (stable) and Windows 10/11 with a D3D11 GPU.
+Needs Rust (`rust-toolchain.toml` names the version; rustup fetches it) and
+Windows 10/11 with a D3D11 GPU.
 
 ```powershell
-cargo build --release
+cargo build --release --locked
 ```
 
 This builds `target\release\xrmimic_runtime.dll` (the runtime),
 `target\release\xrmimic-select.exe` (the runtime selector) and
 `target\release\xrmimic-launch.exe` (a helper the launcher starts).
+
+**On Linux, for Windows** (a Proton prefix, say): `tools/linux/package-windows.sh`
+cross-builds the DLL, the selector, the helper and the server into
+`target/package/XRMimic-windows-x64-gnu`, with a manifest beside them.
+`tools/linux/Containerfile` has the tools it needs:
+
+```sh
+podman build -t xrmimic-build tools/linux
+podman run --rm --security-opt label=disable -v "$PWD:/src" -w /src xrmimic-build sh tools/linux/package-windows.sh
+```
+
+The test runner starts a Windows app on it through Wine or Proton with
+`app --wine` and `XRMIMIC_BIN=<that folder>`; see
+[TESTING.md](tools/test/TESTING.md).
+
+**What a build downloads.** The crates in `Cargo.lock`, compushady at the one
+commit the `Cargo.toml` files name, and the shader compiler (DXC) that
+compushady's build script fetches and checks by its SHA-256. To keep building
+should any of them go away, keep a copy: `cargo vendor` for the crates,
+compushady included, and the DXC libraries from the `.compushady-dxc` folder
+under `target/release`, which an offline build takes from where
+`COMPUSHADY_DXC_PATH` says.
 
 ## Run
 
@@ -717,28 +742,42 @@ the per-eye size, field of view, IPD and frame rate, never the name itself.
 
 `xrmimic-select.exe` is the way to switch: it lists the runtimes, makes the one
 you pick the system's `ActiveRuntime` (Windows asks for approval), remembers the
-one it replaced for **Restore**, and for XRMimic lets Chrome's sandbox
-read its folder (see [Install](#install-windows-package)). It finds the same
-runtimes as the headset window, plus the `xrmimic.json` beside it.
+one it replaced for **Restore** (one XRMimic after another keeps the runtime
+from before the first; with none before, Restore makes none active), and for
+XRMimic lets Chrome's sandbox read its folder (see
+[Install](#install-windows-package)). It finds the same runtimes as the headset
+window, plus the `xrmimic.json` beside it.
 
 Clicking the session in the headset window's bar lists the OpenXR runtimes installed on this
 machine (from `HKLM\SOFTWARE\Khronos\OpenXR\1\AvailableRuntimes`, SteamVR, and
 this checkout's `xrmimic.json`), with the system's marked Active. Picking
 another one and **Switch runtime** makes it the system's `ActiveRuntime` for every OpenXR app; Windows
 asks for administrator approval each time. To undo, pick the previous one. When
-`xrmimic-select.exe` sits beside the app's exe or in `XRMIMIC_HOME`, the window
-switches through it (`--set`), so the previous runtime is kept and Chrome's
-sandbox let in as with the selector; otherwise through an elevated `reg add`.
+`xrmimic-select.exe` sits beside the runtime's DLL or the app's exe, or in
+`XRMIMIC_HOME`, the window switches through it (`--set`), so Chrome's sandbox is
+let in as with the selector; otherwise through an elevated `reg add`. Restore
+knows the previous runtime either way.
 
 The window runs inside Chrome's sandbox, so the switch is done by the launcher's
 helper (`xrmimic-launch watch`), which runs outside it and exits with Chrome.
+It switches only to the runtimes the window lists.
 
 `xrmimic-select.exe --list` prints the runtimes; `--set <manifest>` and
-`--restore` switch from a script (exit code 0, or 3 for a manifest or DLL that
+`--restore` switch from a script, and `--unset` removes what `--set` left for
+XRMimic: its `AvailableRuntimes` values, the sandbox's access to its folder, and
+`ActiveRuntime` when it is XRMimic's, which goes back to the runtime before it,
+or to none (exit code 0, or 3 for a manifest or DLL that
 is missing, 4 when the registry write failed, 5 when Chrome's sandbox could not
 be let in, 6 when Windows did not get approval); `--snapshot <out.png>
 [--row <n>]` saves a picture of its window and exits. The elevated half is the
-same exe, run as `--set <manifest> --elevated`.
+same exe, run as `--set <manifest> --elevated` (or `--unset --elevated`).
+
+On Linux the active runtime is `$XDG_CONFIG_HOME/openxr/1/active_runtime.json`:
+the selector makes it a link to the manifest you pick (`xrmimic-linux.json` in a
+checkout). A plain file there is first copied beside it
+(`kept_runtime_1.json`), and Restore goes back to the copy. The selector never
+changes the files for the whole system (`/etc/openxr/1`, `/etc/xdg`): when one of
+those keeps XRMimic active, `--unset` names it and exits with 4.
 
 ## How Chrome uses it
 
@@ -829,7 +868,7 @@ draws it (not MSAA depth). Other layers
 are not composited headless.
 
 ```sh
-cargo build --release -p xrmimic-runtime
+cargo build --release --locked -p xrmimic-runtime
 tools/linux/headless-compositor.sh        # only without a desktop session
 export XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=xrmimic-wl
 ./xrmimic-chrome.sh http://localhost:8092/
@@ -843,8 +882,11 @@ Linux notes:
   them (`Could not find SharedImageBackingFactory ... OpenXrVulkanBinding`) and
   every frame arrives empty. `tools/linux/headless-compositor.sh` runs GNOME Shell
   headless for that, without root.
-- A Chrome unpacked without root has no sandbox helper, so it runs with
-  `--no-sandbox`; Chrome's Linux XR sandbox with XRMimic is untested.
+- `xrmimic-chrome.sh` leaves Chrome's sandbox on where it can start, and runs
+  a Chrome that has none (unpacked without root) with `--no-sandbox`. XRMimic in
+  Chrome's Linux XR sandbox is untested: `XRMIMIC_NO_SANDBOX=1` turns it off.
+  `XRMIMIC_DEBUG_PORT=9333` opens a DevTools port for scripts; by default there
+  is none. While a Chrome runs on the script's profile, a second start is refused.
 - XRMimic's frame loop runs at 90 Hz on Linux too, but Chrome 158 under headless
   GNOME Shell delivers about 42 new page frames per second, resubmitting the
   previous one in between. The 120 Hz virtual monitor and both ANGLE backends
@@ -1051,7 +1093,7 @@ the top of `probe_client.rs`. A few scripts run on the D3D11 demo (`scene`,
 Windows) for its depth and views.
 
 ```powershell
-cargo build --release --examples
+cargo build --release --lib --bins --examples
 python tests\scripts.py               # every script, 4 at a time; one line each, exit code 1 on a failure
 python tests\scripts.py -k haptics    # the ones with "haptics" in the name
 python tests\scripts.py --server      # with the headset (and the scripts) in xrmimic-server
@@ -1350,11 +1392,18 @@ fails the run on GL errors.
 ## Tests
 
 ```powershell
-cargo test --workspace
+python tests\all.py                   # a release build and everything below, one after another
+cargo test --workspace --locked
+python tests\runner_test.py           # the launchers and the test runner, with stand-ins for the app
 python tests\xrmimic_test.py
 python tests\scripts.py
+python tests\clients.py               # the native clients below, each in every mode
 node tools\smoke\smoke.mjs
 ```
+
+`.github/workflows/ci.yml` runs what needs no GPU. A test whose DLL or program is
+not built fails; two GPU tests in `cargo test` pass without a Vulkan GPU having
+checked nothing, and fail there with `XRMIMIC_REQUIRE_GPU=1`.
 
 `tests/xrmimic_test.py` checks every feature from Python with nothing but the
 standard library: `ctypes` loads `xrmimic_runtime.dll` the way the OpenXR
@@ -1405,10 +1454,11 @@ cd tools\webxr-minimal; python -m http.server 8093   # in another shell
 node tools\smoke\smoke.mjs --system-runtime --url http://localhost:8093/ --click "#enter" --read "document.getElementById('status').textContent"
 ```
 
-`cargo test -p xrmimic-select` runs `--set`, `--list` and `--restore` against
-a test key: `XRMIMIC_SELECT_REG_ROOT` points every read and write at
+`cargo test -p xrmimic-select` runs `--set`, `--list`, `--restore` and `--unset`
+against a test key: `XRMIMIC_SELECT_REG_ROOT` points every read and write at
 `HKCU\Software\XRMimicTest\OpenXR\1` (or the `HKCU\...` key it names) instead
-of HKLM, which needs no elevation, and keeps the previous runtime there too.
+of HKLM, which needs no elevation, and keeps the previous runtime there too. On
+Linux it names a folder to use instead of `$XDG_CONFIG_HOME`.
 
 `--webgpu` draws the first session through WebGPU (`XRGPUBinding`) instead of
 WebGL. `--url <page> --click <selector>` drives someone else's page through
@@ -1564,4 +1614,6 @@ action refused), STAGE's bounds, and that a controller put down by itself
 
 ## License
 
-MIT OR Apache-2.0, at your option.
+MIT OR Apache-2.0, at your option. The packages also hold
+`THIRD-PARTY-LICENSES.txt`, the licences of the crates linked in
+(`tools/notices.py` writes it).

@@ -1117,8 +1117,7 @@ mod tests {
     #[test]
     fn the_window_device_reads_the_eyes_and_depth() {
         let Some(app) = (unsafe { app() }) else {
-            eprintln!("no Vulkan GPU: skipped");
-            return;
+            return crate::canvas::vulkan::no_gpu();
         };
         let (w, h) = (64u32, 32u32);
         let rgba = vk::Format::R8G8B8A8_UNORM;

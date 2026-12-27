@@ -43,7 +43,7 @@ static LOGGER: LazyLock<Mutex<Logger>> = LazyLock::new(|| {
 /// The file this code was loaded from: the runtime DLL in an app, the exe
 /// in xrmimic-server.
 #[cfg(windows)]
-fn module_path() -> Option<String> {
+pub(crate) fn module_path() -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::System::LibraryLoader::{

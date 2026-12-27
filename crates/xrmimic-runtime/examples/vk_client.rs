@@ -122,7 +122,7 @@ unsafe fn run() -> i32 {
     // its layers) when the runtime opens one (a display, not hidden).
     let via_api = cfg!(not(windows));
     let set = |v: &str| std::env::var_os(v).is_some_and(|d| !d.is_empty() && d != "0");
-    let windowed = !via_api || ((set("WAYLAND_DISPLAY") || set("DISPLAY")) && !set("XRMIMIC_HIDDEN") && std::env::var("XRMIMIC_HUB").as_deref() != Ok("0"));
+    let windowed = !via_api || ((set("WAYLAND_DISPLAY") || set("DISPLAY")) && !set("XRMIMIC_HIDDEN") && !std::env::var("XRMIMIC_WINDOW").is_ok_and(|v| v.eq_ignore_ascii_case("off")) && std::env::var("XRMIMIC_HUB").as_deref() != Ok("0"));
     if depth_mode {
         std::env::set_var("XRMIMIC_TEST_DEPTH_VIEW", "1");
     }

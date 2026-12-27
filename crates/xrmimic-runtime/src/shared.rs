@@ -198,14 +198,12 @@ pub struct Shared {
     /// side) and the window.
     pub eye_requests: Requests,
     pub window_requests: Requests,
-    /// Linux: the headset window is up and answers the requests above (else
-    /// the graphics backend reads them back itself).
-    #[cfg_attr(windows, allow(dead_code))]
+    /// The headset window is up and answers the requests above (else the
+    /// graphics backend reads back what it can itself).
     pub window_up: AtomicBool,
     /// The headset window was asked for and is still opening: until it is up
     /// (or has failed), pictures wait for it rather than being answered as
     /// if there were no window.
-    #[cfg_attr(windows, allow(dead_code))]
     pub window_coming: AtomicBool,
     /// The window has the newest frame's eyes open (else the graphics backend
     /// answers for them).
@@ -286,8 +284,9 @@ pub struct WindowRequest {
 /// What the headset window shows, for the control API's state.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct WindowState {
-    /// False: no window (Linux without a display); captures are the eyes,
-    /// and only the Depth view applies to them.
+    /// False: no window (Linux without a display, XRMIMIC_WINDOW=off, or it
+    /// failed). On Linux captures are the eyes then, and only the Depth view
+    /// applies to them; on Windows they fail.
     pub window: bool,
     pub hidden: bool,
     /// The glass interface is up (not when the picture fills the window).
@@ -307,6 +306,8 @@ pub struct WindowState {
     pub passes: u64,
     /// No Depth view either (xrmimic-server without a window: it sees only the eyes).
     pub no_depth: bool,
+    /// Why there is no window, or why its frames fail (None: they do not).
+    pub error: Option<String>,
 }
 
 /// A picture: rows top down, 4 bytes a pixel (B, G, R, A).

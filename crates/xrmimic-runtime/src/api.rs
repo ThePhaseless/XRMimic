@@ -1393,12 +1393,12 @@ pub unsafe extern "system" fn wait_frame(
     crate::traced!("xrWaitFrame", [session, _info, state], || {
         crate::needs!(state);
         // Frames the control API holds back wait here, outside the runtime lock.
-        let gate = match frame_turn(session.into_raw()).sessions.get(&session.into_raw()) {
-            Some(s) if s.running => s.headset.frame_gate(),
+        let pass = match frame_turn(session.into_raw()).sessions.get(&session.into_raw()) {
+            Some(s) if s.running => s.headset.pass_gate(),
             Some(_) => return xr::Result::ERROR_SESSION_NOT_RUNNING,
             None => return xr::Result::ERROR_HANDLE_INVALID,
         };
-        gate.pass();
+        pass();
         let (wake, start, period, render) = {
             let mut rt = rt();
             let Some(s) = rt.sessions.get_mut(&session.into_raw()) else {

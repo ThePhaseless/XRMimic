@@ -371,6 +371,16 @@ on Windows and Linux, and keeps showing the app's frames while it is moved or
 resized. `XRMIMIC_HIDDEN=1` never shows it (Windows: it still draws, for the
 captures; Linux: the headset runs headless).
 
+`XRMIMIC_WINDOW=off` makes no window at all: no window thread, and no graphics
+device for it in the app's process. The user, the control API and
+`/v1/capture/eyes` still work; while frames are held back, the eyes are of the
+last frame that ended since the pause. On Windows `/v1/capture/window` and
+turning a view on fail with the reason; on Linux the headset runs headless, as
+with `XRMIMIC_HIDDEN=1`. `xrmimic-server` on Windows ignores the variable: its
+window is what reads the app's frames. A window that cannot open, or whose
+frames keep failing, counts as no window until it draws again, and
+`session.window.error` in `GET /v1/state` says why.
+
 ### Passthrough
 
 `xrEnumerateEnvironmentBlendModes` offers OPAQUE (first), ALPHA_BLEND and
@@ -393,7 +403,9 @@ keep its aspect). `XRMIMIC_PASSTHROUGH_FOV_DEG=<degrees>` maps it with the
 camera's true horizontal field of view instead, so it covers only part of the
 eye with the room around it. It is mirrored only with
 `XRMIMIC_PASSTHROUGH_MIRROR=1`. `XRMIMIC_PASSTHROUGH_CAMERA` picks
-the camera: unset = the first, a number = that index, text = the first whose
+the camera: unset = the first (none in automation: `XRMIMIC_HIDDEN`,
+`XRMIMIC_CONTROL`, `XRMIMIC_SCRIPT`, `XRMIMIC_CLOCK` or an `XRMIMIC_TEST_*`
+variable set), a number = that index, text = the first whose
 name contains it (ignoring case), `off` = none. `XRMIMIC_PASSTHROUGH_VIDEO=<file>` plays a video
 file instead of the camera, in a loop at its own speed: any format Media
 Foundation reads (MP4, MOV, WMV, ...), shown head-locked like the camera. Around the picture, and
@@ -806,8 +818,8 @@ group), and write access for rumble. Opening a file uses `xdg-open`, deleting a
 recording `gio trash`, and the window's settings live in
 `$XDG_CONFIG_HOME/XRMimic` (else `~/.config/XRMimic`).
 
-Without a display, or with `XRMIMIC_HIDDEN=1`, the headset runs headless: the
-user is driven by the `XRMIMIC_TEST_*` hooks and the control API, and frames
+Without a display, or with `XRMIMIC_HIDDEN=1` or `XRMIMIC_WINDOW=off`, the
+headset runs headless: the user is driven by the `XRMIMIC_TEST_*` hooks and the control API, and frames
 can be checked with `XRMIMIC_CAPTURE` (projection colour only) or the control
 API. `/v1/capture/eyes` then reads the projection layer's eyes back (MSAA
 ones resolved). `/v1/capture/window` gives the same picture, or, while the
@@ -868,7 +880,7 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 | `POST /v1/clock` `{"paused": true}`, `{"step": 10, "wait": true}`, `{"paused": false}` | hold frames back; let a number through (only while they are held, else 409); resume. With `wait` the answer comes once the app has ended the frames let through and the one it was in the middle of, or is a 408 with `ok: false` after 10 s without a frame (what is left of the step is then taken back). A new session needs one frame to get from READY to FOCUSED |
 | `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=5000` | until the app has ended frame N and/or the session is in that state (408 on timeout). A state asked for alone also counts when the session only passed through it since the request; with no session, `EXITING` does when the last one ended so. The wait lets no held frame through, and `FOCUSED` needs one |
 | `GET /v1/capture/eyes?format=png` (or `bmp`) | the eyes side by side, as the app drew them: of a frame that starts after the request, or, while frames are held back, of the last one the app ended |
-| `GET /v1/capture/window?format=png` | the headset window, drawn after the request |
+| `GET /v1/capture/window?format=png` | the headset window, drawn after the request. Without a window: on Windows an error with the reason, which `session.window.error` in `/v1/state` gives too; on Linux the eyes, or their depth with the Depth view on |
 | `POST /v1/user` `{"head": [x, y, z], "yaw": r, "pitch": r, "eyes": [yaw, pitch], "eyes_tracked": true, "present": true, "hands": false, "right": {"put": {...} or null, "input": {...}}}` | set the user exactly (any subset; what a recording's `set_user` lines do) |
 | `POST /v1/script` `{"source": "..."}` or `{"path": "test.rhai"}`, `"async": true` | run a test script; answers with its report when it ends (or at once with `async`) |
 | `GET /v1/script` | whether a script runs, and the last report |
@@ -999,7 +1011,7 @@ so the same script on the same app sees the same frames every time.
 | `pixel(eye, x, y)` | `[r, g, b, a]` of the app's last frame (`eye`: 0 / 1 or `"left"` / `"right"`, pixels of that eye) |
 | `eye_size()` | `[width, height]` of one eye as the app drew it |
 | `capture("eyes.png")` | the eyes side by side as PNG (`.bmp`: BMP); relative paths are next to the script |
-| `window_pixel(x, y)`, `window_size()`, `capture_window("w.png")` | the headset window's picture (where the app's picture is in it: `state().session.window.picture`); without a window, the eyes side by side (grey depth with the Depth view) |
+| `window_pixel(x, y)`, `window_size()`, `capture_window("w.png")` | the headset window's picture (where the app's picture is in it: `state().session.window.picture`); without a window, on Linux the eyes side by side (grey depth with the Depth view), on Windows an error with the reason (also in `state().session.window.error`) |
 | `haptics("right")` | that hand's haptics as in `GET /v1/state`: `amplitude` now, `last` vibration (`duration_ns` as sent, `played_ns`), `count`, `stops`, `history` (the last 512, with `seq` and `time_ns`: on the stepped clock the start of the frame, else the system clock, which display times may be ahead of) |
 | `states()`, `profile()`, `dpad("right")` | the session states so far; the current interaction profile; that hand's dpad bindings (`dpad("right").thumbstick.up`) |
 | `calls("xrEndFrame")`, `calls("xrEndFrame", n)` | the app's calls to that function (the last 200, or `n`), with `args`, `result`, `per_frame` (in the app's process only, as `called`) |
@@ -1016,7 +1028,8 @@ Numbers in scripts are 32-bit floats, like the runtime's own. A script can
 
 Headless, every function works except where there is no window to show:
 on Windows the window exists while hidden (`XRMIMIC_HIDDEN=1`), so its
-views, panel and captures all work; on Linux without a display there is no
+views, panel and captures all work (with `XRMIMIC_WINDOW=off` there is none,
+and they fail with the reason); on Linux without a display there is no
 window, so `views(#{depth})` is the only view (window captures are then the
 eyes, or their depth), and `centre`, `reproject`, `mask`, `panel`, `tab` and
 `help` fail with a message saying so; a headless `xrmimic-server` on Linux
@@ -1199,14 +1212,19 @@ $env:XRMIMIC_SERVER = "local"
 - The app's runtime still makes its swapchains and copies each frame into
   shared textures. The server takes those handles out of the app's process,
   so frames are never copied twice.
-- The pipe admits Chrome's sandboxed XR process.
+- The pipe admits only processes of the user who runs the server, Chrome's
+  sandboxed XR process among them.
 - `XRMIMIC_SERVER_PIPE=<name>` picks another pipe (default `xrmimic`), so
   several servers can run at once. Set the same name for the server and the
-  app.
+  app. A second server on the same name refuses to start. On Windows so does a
+  new one while an app still holds its connection to a server that ended: close
+  the app first.
 - With `XRMIMIC_SERVER` set and no server reachable, `xrCreateSession`
   fails rather than quietly falling back to an in-process headset.
 - The app's `XRMIMIC_TEST_*` variables travel with the session to the
-  server's window.
+  server's window, except `XRMIMIC_TEST_SNAPSHOT` (it names a file to write)
+  and `XRMIMIC_TEST_SWITCH_TO` (it changes the system's runtime): set those two
+  for the server.
 
 On Linux the same steps apply (`target/release/xrmimic-server`, then
 `XRMIMIC_SERVER=local` for the app):
@@ -1436,8 +1454,9 @@ ALPHA_BLEND and a projection layer that is opaque red in each eye's left half
 and alpha 0 in its right half, and checks the left half is red and the right
 half shows the backdrop; `-- passthrough-additive` checks ADDITIVE adds the
 backdrop to the red, and `-- passthrough-inverted` sends the alphas inverted
-(`XR_EXT_composition_layer_inverted_alpha`). Run them with
-`XRMIMIC_PASSTHROUGH_CAMERA=off` so the picture does not depend on a camera.
+(`XR_EXT_composition_layer_inverted_alpha`). With `XRMIMIC_TEST_SNAPSHOT`
+they open no camera unless `XRMIMIC_PASSTHROUGH_CAMERA` names one, so the
+picture does not depend on it.
 `-- mask` turns the window's Mask on, sends the blue projection layer alone,
 asks the runtime for each eye's line loop (`xrGetVisibilityMaskKHR`) and
 checks a grid of points: blue inside the loop, dimmed to 40% outside it.

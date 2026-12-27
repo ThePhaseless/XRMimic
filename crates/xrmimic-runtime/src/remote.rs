@@ -3,10 +3,11 @@
 //!
 //! Two connections per app process: one for requests and their replies (one
 //! at a time), one for the server's pushes (the user, many times a second;
-//! the device when it changes), read by a thread into a mirror. Poses come
-//! from the mirror, so the many space and view calls never wait for the
-//! server; the frame clock does (`next_wake` asks the server, which may hold
-//! frames back). After each frame the shared textures' handle values go to
+//! the device when it changes), read by a thread into a mirror; and one per
+//! session for its waits while the server holds frames back (`pass_gate`), so
+//! the app's other calls go on meanwhile. Poses come from the mirror, so the
+//! many space and view calls never wait for the server; the frame clock does
+//! (`next_wake`). After each frame the shared textures' handle values go to
 //! the server, which opens them itself (Windows), or their file descriptors
 //! when the server does not have them yet (Linux, crate::pipe::unix).
 
@@ -44,6 +45,8 @@ impl Mirror {
 pub struct Connection {
     requests: Mutex<Stream>,
     mirror: Arc<(Mutex<Mirror>, Condvar)>,
+    /// This process, on each of its connections.
+    client: u64,
 }
 
 static CONNECTION: OnceLock<Option<Arc<Connection>>> = OnceLock::new();
@@ -81,12 +84,12 @@ pub fn connection() -> Option<Arc<Connection>> {
 }
 
 impl Connection {
-    fn open() -> std::io::Result<Connection> {
+    pub(crate) fn open() -> std::io::Result<Connection> {
         let client = (std::process::id() as u64) << 32 | (crate::time::now_ns() as u64 & 0xffff_ffff);
-        let mut requests = connect(Duration::from_secs(2))?;
-        send(&mut requests, &Hello { protocol: PROTOCOL, pid: std::process::id(), role: Role::Requests, client })?;
-        let mut pushes = connect(Duration::from_secs(2))?;
-        send(&mut pushes, &Hello { protocol: PROTOCOL, pid: std::process::id(), role: Role::Pushes, client })?;
+        let requests = Self::attach(Role::Requests, client)?;
+        let mut pushes = Self::attach(Role::Pushes, client)?;
+        // The thread below outlives the instance: keep this DLL loaded.
+        crate::control::pin_module();
         let mirror: Arc<(Mutex<Mirror>, Condvar)> = Arc::default();
         let m = mirror.clone();
         std::thread::Builder::new().name("xrmimic-server-pushes".into()).spawn(move || loop {
@@ -104,7 +107,7 @@ impl Connection {
             }
             m.1.notify_all();
         })?;
-        let c = Connection { requests: Mutex::new(requests), mirror };
+        let c = Connection { requests: Mutex::new(requests), mirror, client };
         match c.call(&Request::Device)? {
             Reply::Device { device } => c.mirror.0.lock().unwrap().device = Some(device),
             other => return Err(std::io::Error::other(format!("unexpected reply {other:?}"))),
@@ -113,8 +116,19 @@ impl Connection {
         Ok(c)
     }
 
-    fn call(&self, req: &Request) -> std::io::Result<Reply> {
-        let mut conn = self.requests.lock().unwrap();
+    /// A connection to the server for `role`.
+    fn attach(role: Role, client: u64) -> std::io::Result<Stream> {
+        let mut conn = connect(Duration::from_secs(2))?;
+        send(&mut conn, &Hello { protocol: PROTOCOL, pid: std::process::id(), role, client })?;
+        Ok(conn)
+    }
+
+    pub(crate) fn call(&self, req: &Request) -> std::io::Result<Reply> {
+        Self::call_on(&self.requests, req)
+    }
+
+    fn call_on(conn: &Mutex<Stream>, req: &Request) -> std::io::Result<Reply> {
+        let mut conn = conn.lock().unwrap();
         send(&mut *conn, req)?;
         Self::reply(&mut conn)
     }
@@ -159,6 +173,8 @@ pub struct RemoteHeadset {
     /// When the last frame started.
     wake: i64,
     gate: Arc<FrameGate>,
+    /// For [`Headset::pass_gate`] alone.
+    waits: Arc<Mutex<Stream>>,
     ended: bool,
     /// The dpads last told to the server (the app reports them every sync).
     dpad: Mutex<Vec<(usize, bool, [bool; 5])>>,
@@ -170,6 +186,7 @@ pub struct RemoteHeadset {
 impl RemoteHeadset {
     pub fn start(conn: Arc<Connection>, target: FrameTarget, luid: (u32, i32), options: HeadsetOptions) -> std::io::Result<RemoteHeadset> {
         target.depth_flip.store(options.depth_flip, Ordering::Relaxed);
+        let waits = Arc::new(Mutex::new(Connection::attach(Role::Gate, conn.client)?));
         let req = Request::StartSession {
             app_name: options.app_name,
             hands: options.hands,
@@ -189,6 +206,7 @@ impl RemoteHeadset {
                 period_ns,
                 wake: crate::time::to_xr(crate::time::now_ns()),
                 gate: Arc::new(FrameGate::default()),
+                waits,
                 ended: false,
                 dpad: Mutex::default(),
                 #[cfg(unix)]
@@ -238,8 +256,16 @@ impl Headset for RemoteHeadset {
     }
 
     fn frame_gate(&self) -> Arc<FrameGate> {
-        // The server holds frames back (in `next_wake`); nothing waits here.
+        // The server holds frames back (`pass_gate`); nothing waits here.
         self.gate.clone()
+    }
+
+    fn pass_gate(&self) -> Box<dyn FnOnce() + Send> {
+        let (waits, session) = (self.waits.clone(), self.session);
+        Box::new(move || {
+            // (A lost server is logged by the pushes' thread.)
+            let _ = Connection::call_on(&waits, &Request::PassGate { session });
+        })
     }
 
     fn next_wake(&mut self, last_wake: i64, now: i64, on_grid: bool) -> i64 {
@@ -396,8 +422,8 @@ mod tests {
     /// A script may turn the stepped clock on and off in a running session.
     #[test]
     fn the_time_follows_the_servers_clock() {
-        let (sock, _server) = std::os::unix::net::UnixStream::pair().unwrap();
-        let conn = Arc::new(Connection { requests: Mutex::new(Stream::new(sock)), mirror: Arc::default() });
+        let (sock, waits) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Arc::new(Connection { requests: Mutex::new(Stream::new(sock)), mirror: Arc::default(), client: 0 });
         let headset = RemoteHeadset {
             conn: conn.clone(),
             session: 1,
@@ -405,6 +431,7 @@ mod tests {
             period_ns: 10,
             wake: 5,
             gate: Arc::default(),
+            waits: Arc::new(Mutex::new(Stream::new(waits))),
             ended: false,
             dpad: Mutex::default(),
             fds: Mutex::default(),

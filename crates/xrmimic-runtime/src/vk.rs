@@ -1239,8 +1239,10 @@ impl SessionGfx {
             if let Some(on) = ask.depth {
                 self.depth_view = on;
             }
-            *self.shared.window_state.lock().unwrap() =
-                Some(crate::shared::WindowState { window: false, hidden: true, depth: self.depth_view, ..Default::default() });
+            let mut state = self.shared.window_state.lock().unwrap();
+            // Why there is none stays said.
+            let error = state.take().and_then(|s| s.error);
+            *state = Some(crate::shared::WindowState { window: false, hidden: true, depth: self.depth_view, error, ..Default::default() });
         }
         let until = self.shared.answers_until(started);
         let eyes_due = !eyes_shown && self.shared.eye_requests.any(until);

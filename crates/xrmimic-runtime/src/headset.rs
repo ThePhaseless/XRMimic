@@ -73,9 +73,14 @@ pub trait Headset: Send {
     /// The session's time (ns): the start of the last frame on the
     /// frame-stepped clock, else now as XrTime ([`crate::time::to_xr`]).
     fn now(&self) -> i64;
-    /// Frames may be held back (the control API); xrWaitFrame passes this
-    /// gate, outside the runtime lock, before [`Headset::next_wake`].
+    /// Where the control API holds frames back (a headset in this process).
     fn frame_gate(&self) -> Arc<FrameGate>;
+    /// Frames may be held back: xrWaitFrame runs what this returns, outside
+    /// the runtime lock, before [`Headset::next_wake`].
+    fn pass_gate(&self) -> Box<dyn FnOnce() + Send> {
+        let gate = self.frame_gate();
+        Box::new(move || gate.pass())
+    }
     /// When the next frame should start (ns), after the last one at
     /// `last_wake`, all in the session's time; `on_grid` keeps to the
     /// display's fixed grid. On the frame-stepped clock this also moves the
@@ -694,10 +699,14 @@ impl HeadsetControl for LocalControl {
     }
 
     // On Linux there is no window: the Vulkan side answers with the eyes, or
-    // their depth while the Depth view is on.
+    // their depth while the Depth view is on. On Windows only a window can.
     fn capture_window(&self, timeout: Duration) -> Result<Image, String> {
         let window = self.window();
         let asked = self.shared.window_requests.ask();
+        #[cfg(windows)]
+        if let Some(why) = self.window_state().filter(|s| !s.window).and_then(|s| s.error) {
+            return Err(why);
+        }
         if let Some((eyes, picture)) = self.held_pictures().filter(|_| !window) {
             return picture.or(eyes); // a Depth view without depth: the eyes
         }
@@ -735,8 +744,8 @@ impl HeadsetControl for LocalControl {
 
 /// A headset's control without its threads and window (tests).
 #[cfg(test)]
-pub(crate) fn test_control() -> Arc<dyn HeadsetControl> {
-    Arc::new(LocalControl::over(Arc::default()))
+pub(crate) fn test_control(shared: Arc<Shared>) -> Arc<dyn HeadsetControl> {
+    Arc::new(LocalControl::over(shared))
 }
 
 #[cfg(test)]
@@ -745,7 +754,7 @@ mod tests {
 
     #[test]
     fn a_held_input_shows_at_once_beside_the_other_sources() {
-        let c = test_control();
+        let c = test_control(Arc::default());
         c.scene(&mut |s| s.key(crate::sceneinput::Key::F, true, false).into_iter().collect());
         c.hold_input(1, ControllerInput { squeeze: 1.0, ..Default::default() });
         let right = c.user().controllers[1];

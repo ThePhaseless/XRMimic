@@ -81,7 +81,7 @@ impl ControlledSession for ServerSession {
     }
 }
 
-/// An app process: its two connections share these sessions.
+/// An app process: its connections share these sessions.
 struct Client {
     #[cfg(windows)]
     process: ClientProcess,
@@ -113,24 +113,28 @@ pub fn run() -> i32 {
     crate::remote::IS_SERVER.store(true, Ordering::SeqCst);
     let path = crate::pipe::pipe_path();
     xlog!("xrmimic-server on {path}");
-    crate::control::start_once();
     let listener = match Listener::bind(&path) {
         Ok(l) => l,
         Err(e) => {
             xlog!("server: cannot open {path}: {e}");
-            #[cfg(unix)]
             eprintln!("xrmimic-server: cannot open {path}: {e}");
             return 1;
         }
     };
+    // (Once the pipe is ours: a second server must not write over the first one's XRMIMIC_CONTROL_FILE.)
+    crate::control::start_once();
+    let e = listen(listener);
+    xlog!("server: cannot open {path}: {e}");
+    1
+}
+
+/// Serve each client on a thread of its own; returns why no more can come.
+fn listen(listener: Listener) -> std::io::Error {
     let clients: Arc<Mutex<HashMap<u64, Arc<Client>>>> = Arc::new(Mutex::new(HashMap::new()));
     loop {
         let (conn, pid) = match listener.accept() {
             Ok(c) => c,
-            Err(e) => {
-                xlog!("server: cannot open {path}: {e}");
-                return 1;
-            }
+            Err(e) => return e,
         };
         let clients = clients.clone();
         let _ = std::thread::Builder::new().name("xrmimic-server-client".into()).spawn(move || {
@@ -150,6 +154,8 @@ fn serve(mut conn: Stream, pid: u32, clients: &Mutex<HashMap<u64, Arc<Client>>>)
         let mut c = clients.lock().unwrap();
         match c.get(&hello.client) {
             Some(c) => c.clone(),
+            // (The app is gone already: nothing would ever forget it again.)
+            None if hello.role == Role::Gate => return Err(std::io::Error::other("waits of an app that is not connected")),
             None => {
                 let new = Arc::new(Client {
                     #[cfg(windows)]
@@ -166,13 +172,16 @@ fn serve(mut conn: Stream, pid: u32, clients: &Mutex<HashMap<u64, Arc<Client>>>)
     match hello.role {
         Role::Requests => {
             xlog!("server: app process {pid} connected");
-            let r = requests(&mut conn, &client);
+            // Whatever goes wrong in a request, its sessions end below.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| requests(&mut conn, &client, hello.role)))
+                .unwrap_or_else(|_| Err(std::io::Error::other("a request panicked")));
             disconnected(&client);
             clients.lock().unwrap().remove(&hello.client);
             xlog!("server: app process {pid} disconnected");
             r
         }
         Role::Pushes => pushes(&mut conn, &client),
+        Role::Gate => requests(&mut conn, &client, hello.role),
     }
 }
 
@@ -186,7 +195,7 @@ fn disconnected(client: &Client) {
     crate::headset::forget_app(&client.last);
 }
 
-fn requests(conn: &mut Stream, client: &Client) -> std::io::Result<()> {
+fn requests(conn: &mut Stream, client: &Client, role: Role) -> std::io::Result<()> {
     loop {
         let req: Request = match recv(conn) {
             Ok(r) => r,
@@ -200,7 +209,13 @@ fn requests(conn: &mut Stream, client: &Client) -> std::io::Result<()> {
         let fds = conn.take_fds();
         #[cfg(windows)]
         let fds = ();
-        let reply = handle(req, client, fds);
+        let reply = match req {
+            // (Sessions end with the Requests connection: only it makes them.)
+            req if role == Role::Gate && !matches!(req, Request::PassGate { .. }) => {
+                Reply::Error { message: "only waits for frames here".into() }
+            }
+            req => handle(req, client, fds),
+        };
         send(conn, &reply)?;
     }
 }
@@ -219,6 +234,25 @@ type Received = ();
 #[cfg(unix)]
 type Received = Vec<std::os::fd::OwnedFd>;
 
+/// A test hook an app may set here: not the ones that name a file to write
+/// or a runtime to make the system's (the app may be sandboxed; those work
+/// from the server's own environment).
+fn hook_allowed(name: &str, value: &str) -> bool {
+    name.starts_with("XRMIMIC_TEST_")
+        && !matches!(name, "XRMIMIC_TEST_SNAPSHOT" | "XRMIMIC_TEST_SWITCH_TO")
+        // Upper case only: Windows takes any spelling for the same variable.
+        && name.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+        && !value.contains('\0')
+}
+
+/// Every ring the slot names has textures (the window indexes them).
+fn whole(slot: &crate::gfx::Slot) -> bool {
+    (slot.generation == 0 || !slot.handles.is_empty())
+        && slot.quads.iter().all(|q| !q.handles.is_empty())
+        && slot.depth.iter().all(|d| !d.handles.is_empty())
+        && slot.focus.iter().all(|f| !f.handles.is_empty())
+}
+
 #[cfg_attr(windows, allow(unused_variables))]
 fn handle(req: Request, client: &Client, fds: Received) -> Reply {
     match req {
@@ -226,6 +260,10 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
         Request::StartSession { app_name, hands, depth_flip, depth_flip_auto, luid, test_env, #[cfg(unix)] uuid } => {
             // The window reads its test hooks from this process's environment.
             for (k, v) in test_env {
+                if !hook_allowed(&k, &v) {
+                    xlog!("server: {k:?} is not taken from an app: set it for xrmimic-server");
+                    continue;
+                }
                 xlog!("server: test hook {k}={v}");
                 std::env::set_var(k, v);
             }
@@ -274,9 +312,13 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
             xlog!("server: session {id} for {app_name:?}");
             Reply::Started { session: id, period_ns }
         }
-        Request::WaitFrame { session: id, last_wake, now, on_grid } => {
+        Request::PassGate { session: id } => {
             let Some(s) = session(client, id) else { return no_session(id) };
             s.gate.pass();
+            Reply::Ok
+        }
+        Request::WaitFrame { session: id, last_wake, now, on_grid } => {
+            let Some(s) = session(client, id) else { return no_session(id) };
             let wake = s.headset.lock().unwrap().next_wake(last_wake, now, on_grid);
             Reply::Wake { wake, user: user_state(&s) }
         }
@@ -286,6 +328,7 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
             let taken = take_handles(&s, client, &mut slot).map_err(|e| format!("frame handles: {e}"));
             #[cfg(unix)]
             let taken = s.fds.lock().unwrap().take(&mut slot, fds);
+            let taken = taken.and_then(|()| if whole(&slot) { Ok(()) } else { Err("a frame without its textures".into()) });
             if let Err(message) = taken {
                 // Not shown: captures say so, instead of the frame before.
                 s.target.slot.lock().unwrap().blank(slot.started, &message);
@@ -327,6 +370,9 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
         }
         Request::Haptic { session: id, hand, vibration } => {
             let Some(s) = session(client, id) else { return no_session(id) };
+            if hand > 1 {
+                return Reply::Error { message: format!("no hand {hand}") };
+            }
             let stopped = s.headset.lock().unwrap().haptic(hand, vibration);
             Reply::Haptic { stopped }
         }
@@ -450,8 +496,12 @@ fn answer_pictures(s: &ServerSession) {
     }
     // No views at all here: the frames come as eyes only.
     *shared.window_request.lock().unwrap() = Default::default();
-    *shared.window_state.lock().unwrap() =
-        Some(crate::shared::WindowState { window: false, hidden: true, no_depth: true, ..Default::default() });
+    {
+        let mut state = shared.window_state.lock().unwrap();
+        // Why there is none stays said.
+        let error = state.take().and_then(|s| s.error);
+        *state = Some(crate::shared::WindowState { window: false, hidden: true, no_depth: true, error, ..Default::default() });
+    }
     // Captures while frames are held come between frames: keep this frame's
     // pictures (crate::headset answers from them).
     let keep = shared.may_hold();
@@ -486,7 +536,9 @@ fn answer_pictures(s: &ServerSession) {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::remote::{Connection, RemoteHeadset};
     use serde_json::json;
+    use std::sync::mpsc;
 
     /// A session would open the headset window here: the test is skipped.
     fn display() -> bool {
@@ -600,5 +652,63 @@ mod tests {
         let eyes = s.control.capture_eyes(Duration::from_millis(1));
         end(&client, id);
         assert!(eyes.as_ref().is_err_and(|e| e.contains("missing")), "{:?}", eyes.err());
+    }
+
+    /// A server on a socket of its own, and a session of this process on it.
+    /// (One test: the socket's name belongs to the whole process.)
+    #[test]
+    fn an_app_and_its_server() {
+        let _one = crate::session_tests::one();
+        std::env::set_var("XRMIMIC_SERVER_PIPE", format!("test-{}", std::process::id()));
+        // No window, whatever display this machine has.
+        std::env::set_var("XRMIMIC_HIDDEN", "1");
+        let listener = Listener::bind(&crate::pipe::pipe_path()).unwrap();
+        std::thread::spawn(move || listen(listener));
+        let conn = Arc::new(Connection::open().unwrap());
+        let options = HeadsetOptions { app_name: "app".into(), hands: false, depth_flip: false, depth_flip_auto: false };
+        let mut headset = RemoteHeadset::start(conn.clone(), LocalHeadset::frame_target(), (0, 0), options).unwrap();
+        let session = crate::control::current().unwrap();
+        let gate = session.gate().unwrap();
+        let id = session.info().unwrap().handle;
+
+        // A held frame waits, and the app's other calls do not.
+        gate.set_paused(true);
+        let wait = |headset: &RemoteHeadset| {
+            let (tx, rx) = mpsc::channel();
+            let pass = headset.pass_gate();
+            std::thread::spawn(move || {
+                pass();
+                let _ = tx.send(());
+            });
+            rx
+        };
+        let waiting = wait(&headset);
+        assert!(waiting.recv_timeout(Duration::from_millis(200)).is_err(), "the frame is held");
+        assert!(gate.waiting());
+        headset.report_state("FOCUSED", true);
+        assert_eq!(session.info().unwrap().state, "FOCUSED");
+        gate.step(1);
+        waiting.recv_timeout(Duration::from_secs(5)).expect("a step lets it through");
+        headset.next_wake(0, 0, false);
+        assert_eq!(gate.passed(), 1, "one frame, counted once");
+
+        // What a client may not do.
+        assert!(!hook_allowed("XRMIMIC_SCRIPT", "a.rhai"));
+        assert!(!hook_allowed("XRMIMIC_TEST_SNAPSHOT", "a.bmp"));
+        assert!(!hook_allowed("XRMIMIC_TEST_snapshot", "a.bmp"), "the same variable on Windows");
+        assert!(!hook_allowed("XRMIMIC_TEST_A=B", "1"));
+        assert!(hook_allowed("XRMIMIC_TEST_MOVE", "1"));
+        assert!(conn.call(&Request::Haptic { session: id, hand: 2, vibration: None }).is_err());
+        let slot = crate::gfx::Slot { generation: 1, started: 1, ..Default::default() };
+        assert!(conn.call(&Request::Frame { session: id, slot, frame: 1, shown: 1 }).is_err(), "a ring of no textures");
+        assert!(conn.call(&Request::Haptic { session: id, hand: 1, vibration: None }).is_ok(), "and the session goes on");
+
+        // The session's end lets a held frame go.
+        let waiting = wait(&headset);
+        assert!(waiting.recv_timeout(Duration::from_millis(200)).is_err());
+        headset.shutdown().unwrap()();
+        waiting.recv_timeout(Duration::from_secs(5)).expect("the end of the session lets it go");
+        assert!(session.info().is_none());
+        std::fs::remove_file(crate::pipe::pipe_path()).unwrap();
     }
 }

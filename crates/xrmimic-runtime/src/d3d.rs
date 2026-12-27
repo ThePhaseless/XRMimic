@@ -378,6 +378,9 @@ pub struct SessionGfx {
     /// The focus views' ring (XR_VARJO_quad_views), both side by side.
     focus_ring: Option<Ring>,
     depth_rings: Vec<Option<Ring>>,
+    /// Rings replaced in this frame: the slot names them, and the window may
+    /// open their handles, until the frame's end updates it.
+    retired: Vec<Ring>,
     /// Rings that could not be made, not tried again: size, format, shared.
     failed_rings: std::collections::HashSet<(u32, u32, i32, bool)>,
     capture: Option<(std::path::PathBuf, u64)>,
@@ -566,6 +569,7 @@ impl SessionGfx {
             quad_rings: Vec::new(),
             focus_ring: None,
             depth_rings: Vec::new(),
+            retired: Vec::new(),
             failed_rings: Default::default(),
             capture,
             resolves: Vec::new(),
@@ -758,7 +762,6 @@ impl SessionGfx {
         if self.failed_rings.contains(&(eye_w * 2, eye_h, format.0, false)) {
             return Err("the eyes' textures failed before".into());
         }
-        self.compositor = None;
         let bind = D3D11_BIND_RENDER_TARGET.0 as u32;
         let shared = self.make_fence().and_then(|f| Ok((self.make_ring(eye_w * 2, eye_h, format, bind, true)?, f)));
         let (ring, fence) = match shared {
@@ -782,6 +785,7 @@ impl SessionGfx {
             slot.eye_h = eye_h;
             slot.format = format.0;
         }
+        // (The old one goes here: the slot no longer names its handles.)
         self.compositor = Some(Compositor { ring, fence, next: 0 });
         Ok(())
     }
@@ -846,6 +850,7 @@ impl SessionGfx {
         if ring.as_ref().is_some_and(|r| r.fits(w, h, format)) {
             return ring;
         }
+        self.retired.extend(ring);
         let known = self.failed_rings.len();
         match self.make_ring(w, h, format, bind, true) {
             Ok(r) => {
@@ -1306,6 +1311,8 @@ impl SessionGfx {
                 })
             })
             .collect();
+        drop(slot);
+        self.retired.clear();
         Ok(picture)
     }
 }

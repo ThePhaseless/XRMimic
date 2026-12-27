@@ -683,6 +683,10 @@ fn window(c: &dyn HeadsetControl, body: &Value) -> Result<Value, String> {
     };
     if let Some(state) = c.window_state().filter(|s| !s.window) {
         let wants = |o: Option<bool>| o == Some(true);
+        let asked = [ask.depth, ask.centre, ask.reproject, ask.mask, ask.panel, ask.help].into_iter().any(wants) || ask.tab.is_some();
+        if let Some(why) = state.error.filter(|_| state.no_depth && asked) {
+            return Err(why);
+        }
         if state.no_depth && wants(ask.depth) {
             return Err("no headset window in xrmimic-server (headless): no views, not even Depth; window captures are the eyes".into());
         }
@@ -1185,6 +1189,22 @@ pub(crate) mod tests {
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Views nobody can show are refused with the window's own reason.
+    #[test]
+    fn views_of_a_failed_window_say_why() {
+        let shared = Arc::new(crate::shared::Shared::default());
+        let c = headset::test_control(shared.clone());
+        let state = crate::shared::WindowState { no_depth: true, error: Some("device lost".into()), ..Default::default() };
+        *shared.window_state.lock().unwrap() = Some(state.clone());
+        for ask in [json!({ "depth": true }), json!({ "panel": true }), json!({ "tab": "input" })] {
+            assert_eq!(window(&*c, &ask), Err("device lost".into()), "{ask}");
+        }
+        assert!(window(&*c, &json!({ "depth": false })).is_ok());
+        // Linux: the graphics backend still has the Depth view.
+        *shared.window_state.lock().unwrap() = Some(crate::shared::WindowState { no_depth: false, ..state });
+        assert!(window(&*c, &json!({ "depth": true })).is_ok());
+    }
+
     /// A focused session without an app: `ended` frames have ended.
     pub(crate) struct Fake {
         gate: Arc<FrameGate>,
@@ -1228,7 +1248,7 @@ pub(crate) mod tests {
     /// The newest session is a [`Fake`], as long as the first value lives.
     pub(crate) fn session() -> (One, Arc<Fake>) {
         let one = One(one());
-        let s = Arc::new(Fake { gate: Arc::default(), ended: AtomicU64::new(0), control: headset::test_control() });
+        let s = Arc::new(Fake { gate: Arc::default(), ended: AtomicU64::new(0), control: headset::test_control(Arc::default()) });
         register(1, s.clone());
         (one, s)
     }

@@ -312,7 +312,7 @@ pub fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
     }
 }
 
-// XR_KHR_convert_timespec_time: XrTime is CLOCK_MONOTONIC in nanoseconds.
+// XR_KHR_convert_timespec_time: CLOCK_MONOTONIC and XrTime (see crate::time).
 #[cfg(unix)]
 unsafe extern "system" fn timespec_to_time(
     _instance: xr::Instance,
@@ -322,7 +322,7 @@ unsafe extern "system" fn timespec_to_time(
     crate::traced!("xrConvertTimespecTimeToTimeKHR", [_instance], || {
         crate::needs!(ts, out);
         let ts = &*ts;
-        *out = xr::Time::from_nanos(ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64);
+        *out = xr::Time::from_nanos(crate::time::to_xr(ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64));
         xr::Result::SUCCESS
     })
 }
@@ -335,12 +335,12 @@ unsafe extern "system" fn time_to_timespec(
 ) -> xr::Result {
     crate::traced!("xrConvertTimeToTimespecTimeKHR", [_instance, t], || {
         crate::needs!(out);
-        let ns = t.as_nanos();
-        if ns <= 0 {
+        if t.as_nanos() <= 0 {
             return xr::Result::ERROR_TIME_INVALID;
         }
-        (*out).tv_sec = (ns / 1_000_000_000) as _;
-        (*out).tv_nsec = (ns % 1_000_000_000) as _;
+        let ns = crate::time::to_clock(t.as_nanos());
+        (*out).tv_sec = ns.div_euclid(1_000_000_000) as _;
+        (*out).tv_nsec = ns.rem_euclid(1_000_000_000) as _;
         xr::Result::SUCCESS
     })
 }

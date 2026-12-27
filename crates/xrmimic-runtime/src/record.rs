@@ -11,7 +11,7 @@
 //! clock (as scripts run by default) it gives the app the same user on the
 //! same frames every time.
 
-use crate::control::{input_json, pose_json, ApiError, ApiResult};
+use crate::control::{input_json, known, pose_json, text, ApiError, ApiResult};
 use crate::shared::Mutex;
 use crate::xlog;
 use serde_json::{json, Value};
@@ -147,9 +147,11 @@ pub fn toggle() {
 
 /// `POST /v1/record {on, path?}`.
 pub fn request(body: &Value) -> ApiResult {
+    known(body, &["on", "path"])?;
+    let path = text(body, "path")?.map(PathBuf::from);
     let want = body["on"].as_bool().ok_or("record: {\"on\": true|false, \"path\"?: file}")?;
     if want {
-        let path = start(body["path"].as_str().map(PathBuf::from)).map_err(|e| ApiError::new(409, e))?;
+        let path = start(path).map_err(|e| ApiError::new(409, e))?;
         Ok(json!({ "ok": true, "recording": true, "path": path }))
     } else {
         let (path, frames, script) = stop().map_err(|e| ApiError::new(409, e))?;

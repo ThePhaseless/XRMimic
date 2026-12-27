@@ -187,7 +187,7 @@ impl RemoteHeadset {
                 session,
                 target,
                 period_ns,
-                wake: crate::time::now_ns(),
+                wake: crate::time::to_xr(crate::time::now_ns()),
                 gate: Arc::new(FrameGate::default()),
                 ended: false,
                 dpad: Mutex::default(),
@@ -233,7 +233,7 @@ impl Headset for RemoteHeadset {
         if self.stepped() {
             self.wake
         } else {
-            crate::time::now_ns()
+            crate::time::to_xr(crate::time::now_ns())
         }
     }
 

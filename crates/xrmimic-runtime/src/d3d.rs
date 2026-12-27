@@ -106,7 +106,7 @@ pub unsafe extern "system" fn qpc_to_time(
 ) -> xr::Result {
     crate::traced!("xrConvertWin32PerformanceCounterToTimeKHR", [_instance, counter, out], || {
         crate::needs!(counter, out);
-        *out = xr::Time::from_nanos(time::ticks_to_ns(*counter, time::qpc_frequency()));
+        *out = xr::Time::from_nanos(time::to_xr(time::ticks_to_ns(*counter, time::qpc_frequency())));
         xr::Result::SUCCESS
     })
 }
@@ -117,7 +117,7 @@ pub unsafe extern "system" fn time_to_qpc(_instance: xr::Instance, t: xr::Time, 
         if t.as_nanos() <= 0 {
             return xr::Result::ERROR_TIME_INVALID;
         }
-        *out = time::ns_to_ticks(t.as_nanos(), time::qpc_frequency());
+        *out = time::ns_to_ticks(time::to_clock(t.as_nanos()), time::qpc_frequency());
         xr::Result::SUCCESS
     })
 }

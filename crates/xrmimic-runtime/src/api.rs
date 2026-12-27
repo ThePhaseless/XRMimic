@@ -816,7 +816,8 @@ pub unsafe extern "system" fn create_session(
             depth_flip: flip,
             depth_flip_auto: auto,
         };
-        let now = time::now_ns();
+        // (Where the last session's time got to, if that ran ahead.)
+        let now = time::to_xr(time::now_ns());
         // The headset: in this process, or in xrmimic-server (XRMIMIC_SERVER).
         let remote = crate::remote::connection();
         // Asked for the server but cannot reach it: fail rather than quietly
@@ -1398,7 +1399,7 @@ pub unsafe extern "system" fn wait_frame(
             None => return xr::Result::ERROR_HANDLE_INVALID,
         };
         gate.pass();
-        let (wake, period, render) = {
+        let (wake, start, period, render) = {
             let mut rt = rt();
             let Some(s) = rt.sessions.get_mut(&session.into_raw()) else {
                 return xr::Result::ERROR_HANDLE_INVALID;
@@ -1408,7 +1409,14 @@ pub unsafe extern "system" fn wait_frame(
             }
             let now = time::now_ns();
             let on_grid = std::env::var_os("XRMIMIC_VSYNC_GRID").is_some();
-            let wake = s.headset.next_wake(s.last_wake, now, on_grid);
+            let wake = s.headset.next_wake(s.last_wake, time::to_xr(now), on_grid);
+            // The stepped clock does not wait.
+            let start = if s.headset.stepped() {
+                time::run_ahead(wake - now);
+                now
+            } else {
+                time::to_clock(wake)
+            };
             let period = s.headset.period_ns();
             let st = &mut s.stats;
             if st.ended > 0 {
@@ -1417,14 +1425,14 @@ pub unsafe extern "system" fn wait_frame(
             }
             st.wait_called = now;
             if std::env::var_os("XRMIMIC_TRACE_FRAMES").is_some() {
-                xlog!("trace wait-call (wake in {:.2} ms)", (wake - now) as f64 / 1e6);
+                xlog!("trace wait-call (wake in {:.2} ms)", (start - now) as f64 / 1e6);
             }
             s.last_wake = wake;
             s.waits.push_back(now);
             let render = matches!(s.state, xr::SessionState::VISIBLE | xr::SessionState::FOCUSED);
-            (wake, period, render)
+            (wake, start, period, render)
         };
-        time::sleep_until(wake);
+        time::sleep_until(start);
         let mut rt = rt();
         if let Some(s) = rt.sessions.get_mut(&session.into_raw()) {
             let now = time::now_ns();

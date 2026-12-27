@@ -213,8 +213,8 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// The session's time (ns): the start of the last frame on the
-    /// frame-stepped clock, else now.
+    /// The haptics' time (ns): the start of the last frame on the
+    /// frame-stepped clock, else the system clock's now.
     pub fn now(&self) -> i64 {
         if self.stepped.load(Ordering::Relaxed) {
             self.wake.load(Ordering::Relaxed)

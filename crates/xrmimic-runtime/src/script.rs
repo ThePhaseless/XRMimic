@@ -38,7 +38,7 @@
 //! XRMIMIC_SCRIPT), returned by `/v1/script`. XRMIMIC_SCRIPT_EXIT=1 then asks
 //! the app to quit; a failed script ends the process with exit code 1 once
 //! the session is gone, and a process still there after a grace period ends
-//! with 0 (passed) or 1.
+//! with 4 (passed, but the app did not quit) or 1.
 
 use crate::control::{self, ApiError};
 use crate::shared::Mutex;
@@ -75,13 +75,22 @@ impl Drop for Running {
 
 /// The running script is asked to stop (crate::script::cancel).
 static CANCEL: AtomicBool = AtomicBool::new(false);
+/// The script is in wait_state with no session, for longer than END_GRACE yet.
+/// A wait with less than that left still holds up xrDestroySession, and so
+/// never sees the next session: that one needs a longer timeout.
+static AWAITS_SESSION: AtomicBool = AtomicBool::new(false);
 static LAST_REPORT: Mutex<Option<Value>> = Mutex::new(None);
 static ENV_SCRIPT: Once = Once::new();
 
 /// How long frames(n) waits for the app without it ending a frame.
 const STALL: Duration = Duration::from_secs(60);
+/// How long xrDestroySession gives a running script to end.
+const END_GRACE: Duration = Duration::from_secs(5);
 /// How long a quitting app has before XRMIMIC_SCRIPT_EXIT ends the process.
 const EXIT_GRACE: Duration = Duration::from_secs(15);
+/// The exit code of a process ended after that though its script passed (3 is
+/// what abort() gives on Windows).
+const NOT_QUIT: i32 = 4;
 
 fn env_script() -> Option<PathBuf> {
     std::env::var_os("XRMIMIC_SCRIPT").filter(|v| !v.is_empty()).map(PathBuf::from)
@@ -102,6 +111,7 @@ pub fn session_started() {
         control::pin_module();
         let _ = std::thread::Builder::new().name("xrmimic-script".into()).spawn(move || {
             RUNNING.store(true, Ordering::SeqCst);
+            CANCEL.store(false, Ordering::SeqCst);
             let running = Running;
             let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()));
             let report = run(&path.display().to_string(), source, path.parent().map(Path::to_path_buf));
@@ -122,16 +132,19 @@ pub fn session_started() {
 
 /// A session was destroyed: a running script notices at its next step or
 /// wait; give it a moment to end and write its report, so an app that exits
-/// next does not cut it short.
+/// next does not cut it short. One that waits longer than that for the next
+/// session is not waited for: that session comes only after this returns.
 pub fn session_destroyed() {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while RUNNING.load(Ordering::SeqCst) && Instant::now() < deadline {
+    let deadline = Instant::now() + END_GRACE;
+    while RUNNING.load(Ordering::SeqCst) && !AWAITS_SESSION.load(Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
 /// XRMIMIC_SCRIPT_EXIT: ask the app to quit (as closing the window does);
-/// end the process if it fails (once the session is gone) or lingers.
+/// end the process if it fails (once the session is gone) or lingers. An app
+/// that has not quit in time gets an exit code of its own: its script passed,
+/// its shutdown did not.
 fn exit_after(passed: bool) {
     xlog!("script: asking the app to quit (XRMIMIC_SCRIPT_EXIT)");
     if let Some(c) = control::current_control() {
@@ -141,20 +154,26 @@ fn exit_after(passed: bool) {
     // In xrmimic-server the app is in another process: once its session is
     // gone there is nothing to wait for.
     let server = crate::remote::IS_SERVER.load(Ordering::SeqCst);
+    let mut code = if passed { NOT_QUIT } else { 1 };
     while Instant::now() < deadline {
         if (!passed || server) && control::current().and_then(|s| s.info()).is_none() {
+            code = if passed { 0 } else { 1 };
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let code = if passed { 0 } else { 1 };
+    if code == NOT_QUIT {
+        xlog!("script: the app did not quit within {} s", EXIT_GRACE.as_secs());
+    }
     xlog!("script: ending the process with exit code {code}");
     std::process::exit(code);
 }
 
 /// `POST /v1/script {source | path, async?}`.
 pub fn run_request(body: &Value) -> Result<Value, ApiError> {
-    let (name, source, base) = match (body["source"].as_str(), body["path"].as_str()) {
+    control::known(body, &["source", "path", "async"])?;
+    let background = control::flag(body, "async")?.unwrap_or(false);
+    let (name, source, base) = match (control::text(body, "source")?, control::text(body, "path")?) {
         (Some(s), _) => ("<source>".to_string(), Ok(s.to_string()), None),
         (None, Some(p)) => {
             let p = PathBuf::from(p);
@@ -169,6 +188,8 @@ pub fn run_request(body: &Value) -> Result<Value, ApiError> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err(ApiError::new(409, "a script is running"));
     }
+    // Here, not in run(): a stop sent once this has answered must hold.
+    CANCEL.store(false, Ordering::SeqCst);
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("xrmimic-script".into()).spawn(move || {
         let running = Running;
@@ -181,7 +202,7 @@ pub fn run_request(body: &Value) -> Result<Value, ApiError> {
         RUNNING.store(false, Ordering::SeqCst);
         return Err(ApiError::new(500, e.to_string()));
     }
-    if body["async"].as_bool().unwrap_or(false) {
+    if background {
         return Ok(json!({ "ok": true, "running": true }));
     }
     rx.recv().map_err(|_| ApiError::new(500, "the script's thread ended without a report"))
@@ -349,7 +370,6 @@ fn release_clock() {
 /// Run a script to its end; the report.
 fn run(name: &str, source: Result<String, String>, base: Option<PathBuf>) -> Value {
     let started = Instant::now();
-    CANCEL.store(false, Ordering::SeqCst);
     *LAST_CONTROL.lock().unwrap() = None;
     hold_clock();
     settle();
@@ -481,34 +501,7 @@ fn advance(nc: &NativeCallContext, ctx: &Rc<RefCell<Ctx>>, n: u64) -> R<()> {
 fn step_held(k: u64) -> R<()> {
     hold_clock();
     let session = control::current().ok_or_else(|| err("frames: no session"))?;
-    let gate = session.gate().ok_or_else(|| err("frames: no session"))?;
-    let ended = |s: &Arc<dyn control::ControlledSession>| s.info().map(|i| i.frame);
-    let start = ended(&session).ok_or_else(|| err("frames: the session ended"))?;
-    let target_pass = gate.passed() + k;
-    gate.step(k);
-    let mut last = (start, gate.passed(), Instant::now());
-    loop {
-        going()?;
-        let passed = gate.passed();
-        let Some(now) = ended(&session) else { return Err(err("frames: the session ended")) };
-        if passed >= target_pass && now >= passed {
-            return Ok(());
-        }
-        // A frame the app waited for but threw away (no xrEndFrame) never
-        // ends: enough frames ended and nothing moved for half a second.
-        if passed >= target_pass && now >= start + k && last.2.elapsed() > Duration::from_millis(500) {
-            return Ok(());
-        }
-        if (now, passed) != (last.0, last.1) {
-            last = (now, passed, Instant::now());
-        } else if last.2.elapsed() > STALL {
-            return Err(err(format!(
-                "frames({k}): the app ended frame {now} and stopped ({} s without a frame)",
-                STALL.as_secs()
-            )));
-        }
-        std::thread::sleep(Duration::from_micros(200));
-    }
+    control::step_frames(&*session, k, STALL, || !CANCEL.load(Ordering::SeqCst)).map_err(|e| err(format!("frames({k}): {e}")))
 }
 
 /// The real-time clock: wait until the app has ended `k` more frames.
@@ -801,10 +794,13 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
     {
         let c = ctx.clone();
         e.register_fn("turn", move |nc: NativeCallContext, m: Map, frames: INT| -> R<()> {
+            let by = to_json(&Dynamic::from_map(m))?;
+            let get = |k: &str| control::number(&by, k).map(|v| v.unwrap_or(0.0));
+            let (dy, dp) = control::known(&by, &["yaw", "pitch"])
+                .and_then(|()| Ok((get("yaw")?, get("pitch")?)))
+                .map_err(|e| err(format!("turn: {e}")))?;
             let control = control::current_control().ok_or_else(|| err("turn: no session"))?;
             let user = control.user();
-            let get = |k: &str| m.get(k).and_then(num).unwrap_or(0.0) as f32;
-            let (dy, dp) = (get("yaw"), get("pitch"));
             let n = frames.max(0) as u64;
             if n == 0 {
                 control.set_head(None, Some(user.yaw + dy), Some(user.pitch + dp));
@@ -822,8 +818,8 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
         let c = ctx.clone();
         e.register_fn("walk", move |nc: NativeCallContext, d: Array, frames: INT| -> R<()> {
             let control = control::current_control().ok_or_else(|| err("walk: no session"))?;
-            let v: Vec<f32> = d.iter().filter_map(num).map(|x| x as f32).collect();
-            if v.len() != 3 {
+            let v: Vec<f32> = d.iter().filter_map(num).map(|x| x as f32).filter(|x| x.is_finite()).collect();
+            if v.len() != 3 || d.len() != 3 {
                 return Err(err("walk: [dx, dy, dz] (metres, STAGE)"));
             }
             let p0 = control.user().head_position;
@@ -864,7 +860,9 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
                     control = session_control();
                 }
                 // A session already gone (the app ended it at once): its last state.
-                let state = match control::current().and_then(|s| s.info()) {
+                let info = control::current().and_then(|s| s.info());
+                let between = info.is_none() && deadline > Instant::now() + END_GRACE;
+                let state = match info {
                     Some(i) => i.state,
                     None => session_control().and_then(|c| c.states().last().cloned()).unwrap_or_default(),
                 };
@@ -887,7 +885,9 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
                         }
                     }
                 }
+                AWAITS_SESSION.store(between, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(1));
+                AWAITS_SESSION.store(false, Ordering::SeqCst);
             }
         };
         let w2 = wait_state.clone();
@@ -1093,12 +1093,59 @@ mod tests {
 
     #[test]
     fn checks_and_numbers() {
+        // CANCEL is shared with the tests that stop a script.
+        let _one = control::tests::session();
+        CANCEL.store(false, Ordering::SeqCst);
         assert!(eval("near(1.0, 1.05, 0.1)").unwrap().as_bool().unwrap());
         assert!(!eval("near([1.0, 2], [1.0, 2.5], 0.1)").unwrap().as_bool().unwrap());
         assert!(eval("expect(1 < 2, \"x\")").unwrap().as_bool().unwrap());
         assert!(eval("require(false, \"stop\")").unwrap_err().to_string().contains("require failed: stop"));
         assert!(eval("on(\"nope\", |x| x)").is_err());
+        for wrong in ["turn(#{yw: 0.5}, 0)", "turn(#{yaw: \"0.5\"}, 0)"] {
+            assert!(eval(wrong).unwrap_err().to_string().contains("turn: "), "{wrong}");
+        }
         // Script numbers are f32: a recording's literals read back exactly.
         assert_eq!(eval("0.3").unwrap().as_float().unwrap(), 0.3f32);
+    }
+
+    /// Start a script without waiting for it.
+    fn start(source: &str) {
+        run_request(&json!({ "source": source, "async": true })).unwrap();
+    }
+
+    fn report() -> Value {
+        while running() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        status()["report"].clone()
+    }
+
+    #[test]
+    fn a_stop_right_after_the_start_is_kept() {
+        let (_one, _s) = control::tests::session();
+        for _ in 0..20 {
+            start("sleep(200)");
+            cancel();
+            assert_eq!(report()["error"], STOPPED);
+        }
+    }
+
+    #[test]
+    fn a_destroyed_session_does_not_wait_for_a_script_that_waits_for_the_next() {
+        let (_one, s) = control::tests::session();
+        start("wait_state(\"READY\", 20000)");
+        std::thread::sleep(Duration::from_millis(50));
+        control::unregister(1, Vec::new());
+        let t = Instant::now();
+        session_destroyed();
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        cancel();
+        report();
+        // One about to end is waited for: its report is written before the app goes on.
+        control::register(1, s);
+        start("wait_state(\"READY\", 300)");
+        control::unregister(1, Vec::new());
+        session_destroyed();
+        assert!(!running());
     }
 }

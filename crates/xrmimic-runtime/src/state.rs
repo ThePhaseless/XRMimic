@@ -236,11 +236,6 @@ static RUNTIME: LazyLock<Mutex<Runtime>> = LazyLock::new(|| {
     })
 });
 
-/// The runtime if nobody holds it right now (for the call trace, which must never block).
-pub fn try_rt() -> Option<MutexGuard<'static, Runtime>> {
-    RUNTIME.try_lock().ok()
-}
-
 pub fn rt() -> MutexGuard<'static, Runtime> {
     RUNTIME.lock().unwrap_or_else(|e| e.into_inner())
 }

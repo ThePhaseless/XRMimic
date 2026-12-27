@@ -71,18 +71,19 @@ pub trait Headset: Send {
     /// stopped one still playing.
     fn haptic(&self, hand: usize, vibration: Option<Vibration>) -> bool;
     /// The session's time (ns): the start of the last frame on the
-    /// frame-stepped clock, else now.
+    /// frame-stepped clock, else now as XrTime ([`crate::time::to_xr`]).
     fn now(&self) -> i64;
     /// Frames may be held back (the control API); xrWaitFrame passes this
     /// gate, outside the runtime lock, before [`Headset::next_wake`].
     fn frame_gate(&self) -> Arc<FrameGate>;
     /// When the next frame should start (ns), after the last one at
-    /// `last_wake`; `on_grid` keeps to the display's fixed grid. On the
-    /// frame-stepped clock this also moves the simulated user one period on.
+    /// `last_wake`, all in the session's time; `on_grid` keeps to the
+    /// display's fixed grid. On the frame-stepped clock this also moves the
+    /// simulated user one period on, and nobody waits until then.
     fn next_wake(&mut self, last_wake: i64, now: i64, on_grid: bool) -> i64;
     /// The display's frame period (ns).
     fn period_ns(&self) -> i64;
-    /// The frame-stepped clock is on (XRMIMIC_CLOCK=step).
+    /// The frame-stepped clock is on (XRMIMIC_CLOCK=step, or a script).
     fn stepped(&self) -> bool;
     /// The user closed the headset: the session should stop.
     fn close_requested(&self) -> bool;
@@ -152,20 +153,21 @@ impl FrameGate {
         self.changed.notify_all();
     }
 
-    /// Allow `frames` more frames while paused.
-    pub fn step(&self, frames: u64) {
+    /// Allow `frames` more frames while paused; how many will have passed
+    /// ([`FrameGate::passed`]) once every allowed one has.
+    pub fn step(&self, frames: u64) -> u64 {
         let mut s = self.state.lock().unwrap();
-        s.allowed += frames;
+        // Not paused, they would come through the next pause.
+        if s.paused {
+            s.allowed = s.allowed.saturating_add(frames);
+        }
         self.changed.notify_all();
+        s.passed.saturating_add(s.allowed)
     }
 
-    /// Wait until the allowed frames have started, up to `timeout`; true if they did.
-    pub fn wait_drained(&self, timeout: Duration) -> bool {
-        let s = self.state.lock().unwrap();
-        let (s, r) =
-            self.changed.wait_timeout_while(s, timeout, |s| s.allowed > 0 && !s.open).unwrap_or_else(|e| e.into_inner());
-        drop(s);
-        !r.timed_out()
+    /// Allow no more frames for now; paused stays paused.
+    pub fn take_back(&self) {
+        self.state.lock().unwrap().allowed = 0;
     }
 
     /// Never wait again (the session is ending).
@@ -225,7 +227,9 @@ pub trait HeadsetControl: Send + Sync {
     /// Put the controllers down (tracked hands) or pick them up.
     fn set_hands(&self, on: bool);
     fn hands(&self) -> bool;
-    /// The session's time (see [`Headset::now`]).
+    /// The time the haptics are stamped with ([`Shared::now`]): the start of
+    /// the last frame on the frame-stepped clock, else the system clock, which
+    /// [`Headset::now`] may be ahead of.
     fn now(&self) -> i64;
     /// Each hand's haptics: what plays, the last vibration, how many.
     fn haptics(&self) -> [xrmimic_core::haptics::HapticState; 2];
@@ -268,8 +272,6 @@ pub struct LocalHeadset {
     window: Option<crate::ui::Window>,
     user_thread: Option<std::thread::JoinHandle<()>>,
     clock: FrameClock,
-    /// The clock was stepped at the last frame (to notice it handed back).
-    was_stepped: bool,
     control: Arc<LocalControl>,
 }
 
@@ -364,11 +366,11 @@ impl LocalHeadset {
             }
         }
         let sim = Arc::new(Mutex::new(user));
-        let control = Arc::new(LocalControl { sim: sim.clone(), shared: shared.clone() });
+        let driver = Arc::new(crate::simthread::Driver::new(&sim));
+        let control = Arc::new(LocalControl { sim: sim.clone(), driver: driver.clone(), shared: shared.clone() });
         *app = Some(control.clone());
         *last = Some(control.clone());
         drop((app, last));
-        let driver = Arc::new(crate::simthread::Driver::new(&sim));
         let user_thread = crate::simthread::spawn(sim.clone(), shared.clone(), driver.clone());
         let window = crate::ui::Window::spawn(luid, sim.clone(), shared.clone());
         let hz = std::env::var("XRMIMIC_REFRESH").ok().and_then(|s| s.parse().ok()).unwrap_or(device.default_refresh);
@@ -379,7 +381,6 @@ impl LocalHeadset {
             window: Some(window),
             user_thread,
             clock: FrameClock::new(hz, now),
-            was_stepped: stepped,
             control,
         }
     }
@@ -401,8 +402,8 @@ impl Headset for LocalHeadset {
     }
 
     fn haptic(&self, hand: usize, vibration: Option<Vibration>) -> bool {
-        let at = self.shared.now();
         let mut state = self.shared.haptics.lock().unwrap();
+        let at = self.shared.now(); // under the lock: see `set_stepped`
         // Off, though the app may not know yet. (Looked at under the lock:
         // `hold_input` sets it first, then ends what plays.)
         if self.shared.control_input.lock().unwrap()[hand].disconnected {
@@ -425,7 +426,9 @@ impl Headset for LocalHeadset {
     }
 
     fn now(&self) -> i64 {
-        self.shared.now()
+        let now = self.shared.now();
+        // (Stepped, the last frame's start is XrTime already.)
+        if self.stepped() { now } else { crate::time::to_xr(now) }
     }
 
     fn frame_gate(&self) -> Arc<FrameGate> {
@@ -433,20 +436,14 @@ impl Headset for LocalHeadset {
     }
 
     fn next_wake(&mut self, last_wake: i64, now: i64, on_grid: bool) -> i64 {
-        let stepped = self.shared.stepped.load(Ordering::Relaxed);
-        let was_stepped = std::mem::replace(&mut self.was_stepped, stepped);
-        // Back to real time after the stepped clock (a script handed it
-        // back): its display times may have run ahead of the wall clock, so
-        // pick up from now rather than wait for the wall clock to catch up.
-        let real = if was_stepped { last_wake.min(now) } else { last_wake };
-        let wake = if stepped {
+        let wake = if self.stepped() {
             // One period of the user's time per frame, whatever the wall clock says.
             self.driver.step(&self.sim, &self.shared, self.clock.period_ns as f32 / 1e9);
             last_wake + self.clock.period_ns
         } else if on_grid {
-            self.clock.wake_after(real, now)
+            self.clock.wake_after(last_wake, now)
         } else {
-            self.clock.wake_free(real, now)
+            self.clock.wake_free(last_wake, now)
         };
         self.shared.wake.store(wake, Ordering::Relaxed);
         wake
@@ -519,10 +516,18 @@ impl Headset for LocalHeadset {
 /// The control API's view of a [`LocalHeadset`].
 pub struct LocalControl {
     sim: Arc<Mutex<SimState>>,
+    driver: Arc<crate::simthread::Driver>,
     shared: Arc<Shared>,
 }
 
 impl LocalControl {
+    /// A headset's control without its threads and window.
+    #[cfg(test)]
+    fn over(shared: Arc<Shared>) -> LocalControl {
+        let sim = Arc::new(Mutex::new(SimState::new(&DeviceProfile::quest2())));
+        LocalControl { driver: Arc::new(crate::simthread::Driver::new(&sim)), sim, shared }
+    }
+
     /// The headset window is up, or still opening.
     fn window(&self) -> bool {
         self.shared.window_up.load(Ordering::SeqCst) || self.shared.window_coming.load(Ordering::SeqCst)
@@ -599,11 +604,13 @@ impl HeadsetControl for LocalControl {
     fn hold_input(&self, hand: usize, input: ControllerInput) {
         self.shared.control_input.lock().unwrap()[hand] = input;
         if input.disconnected {
-            let now = self.shared.now();
-            self.shared.haptics.lock().unwrap()[hand].end(now);
+            let mut haptics = self.shared.haptics.lock().unwrap();
+            haptics[hand].end(self.shared.now());
         }
-        // Values show at once even when the user is stepped per frame.
+        // Values show at once, not at the user's next step: his thread's in
+        // real time (so take one, of no time), the next frame's when stepped.
         if !self.shared.stepped.load(Ordering::Relaxed) {
+            self.driver.step(&self.sim, &self.shared, 0.0);
             return;
         }
         let mut s = self.sim.lock().unwrap();
@@ -704,7 +711,17 @@ impl HeadsetControl for LocalControl {
     }
 
     fn set_stepped(&self, on: bool) {
-        self.shared.stepped.store(on, Ordering::Relaxed);
+        let mut haptics = self.shared.haptics.lock().unwrap();
+        let mut log = self.shared.haptic_log.lock().unwrap();
+        let before = self.shared.now();
+        if self.shared.stepped.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        // The two clocks can be far apart: what plays goes on from where it
+        // is, and the log stays in step with it.
+        let by = self.shared.now() - before;
+        let playing = haptics.iter_mut().flat_map(|h| [&mut h.playing, &mut h.last]).flatten().map(|(_, at)| at);
+        playing.chain(log.iter_mut().flatten().map(|e| &mut e.at)).for_each(|at| *at += by);
     }
 
     fn stepped(&self) -> bool {
@@ -716,14 +733,29 @@ impl HeadsetControl for LocalControl {
     }
 }
 
+/// A headset's control without its threads and window (tests).
+#[cfg(test)]
+pub(crate) fn test_control() -> Arc<dyn HeadsetControl> {
+    Arc::new(LocalControl::over(Arc::default()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn a_held_input_shows_at_once_beside_the_other_sources() {
+        let c = test_control();
+        c.scene(&mut |s| s.key(crate::sceneinput::Key::F, true, false).into_iter().collect());
+        c.hold_input(1, ControllerInput { squeeze: 1.0, ..Default::default() });
+        let right = c.user().controllers[1];
+        assert_eq!((right.squeeze, right.trigger), (1.0, 1.0), "the control API's grip, the key F's trigger");
+    }
+
+    #[test]
     fn captures_of_held_frames_are_of_the_last_one() {
         let shared = Arc::new(Shared::default());
-        let control = LocalControl { sim: Arc::new(Mutex::new(SimState::new(&device()))), shared: shared.clone() };
+        let control = LocalControl::over(shared.clone());
         let now = Duration::from_millis(1);
         // The last frame had no projection layer: said so, no older picture.
         let none: Picture = Err(crate::shared::NO_PROJECTION.into());
@@ -753,7 +785,7 @@ mod tests {
             let started = crate::time::now_ns();
             shared.gate.set_paused(true);
             shared.frame_ended(0, None, true, true); // the frame before was not read back
-            let control = LocalControl { sim: Arc::new(Mutex::new(SimState::new(&device()))), shared: shared.clone() };
+            let control = LocalControl::over(shared.clone());
             let captures = std::thread::spawn(move || {
                 let wait = Duration::from_millis(500);
                 (control.capture_eyes(wait), control.capture_window(wait))
@@ -769,7 +801,7 @@ mod tests {
     #[test]
     fn the_depth_flag_and_whether_the_window_may_change_it() {
         let shared = Arc::new(Shared::default());
-        let control = LocalControl { sim: Arc::new(Mutex::new(SimState::new(&device()))), shared: shared.clone() };
+        let control = LocalControl::over(shared.clone());
         shared.window_up.store(true, Ordering::SeqCst);
         shared.depth_flip.store(true, Ordering::Relaxed);
         shared.depth_flip_auto.store(false, Ordering::Relaxed);
@@ -796,10 +828,11 @@ mod tests {
             g.pass();
             g.pass(); // the third waits
         });
-        assert!(gate.wait_drained(Duration::from_secs(5)), "two frames went through");
-        std::thread::sleep(Duration::from_millis(50));
+        while gate.passed() < 3 || !gate.waiting() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(!t.is_finished(), "the third frame waits");
-        gate.step(1);
+        assert_eq!(gate.step(1), 4);
         t.join().unwrap();
         assert_eq!(gate.status(), (true, 0));
         // Resuming or shutting down lets everything through.
@@ -807,5 +840,10 @@ mod tests {
         let t = std::thread::spawn(move || g.pass());
         gate.open();
         t.join().unwrap();
+        // Not paused, a step is not kept for the next pause.
+        gate.set_paused(false);
+        gate.step(5);
+        gate.set_paused(true);
+        assert_eq!(gate.status(), (true, 0));
     }
 }

@@ -908,6 +908,118 @@ fn haptics_play_on_the_stepped_clock() {
 }
 
 #[test]
+fn stepped_frames_do_not_wait_and_time_never_goes_back() {
+    let app = App::new();
+    app.run();
+    let control = crate::control::current_control().unwrap();
+    let set = app.set("set");
+    let buzz = app.action(set, "buzz", xr::ActionType::VIBRATION_OUTPUT);
+    let bound = [(buzz, "/user/hand/left/output/haptic")];
+    assert_eq!(app.suggest("/interaction_profiles/khr/simple_controller", &bound), xr::Result::SUCCESS);
+    assert_eq!(app.attach(&[set]), xr::Result::SUCCESS);
+    // Frames: how far apart their display times are, and how long they took.
+    let run = |last: &mut i64, n: usize| {
+        let began = std::time::Instant::now();
+        let apart: Vec<i64> = (0..n)
+            .map(|_| {
+                let time = app.frame().predicted_display_time.as_nanos();
+                time - std::mem::replace(last, time)
+            })
+            .collect();
+        (apart, began.elapsed().as_nanos() as i64)
+    };
+    let fs = app.frame();
+    let (mut last, period) = (fs.predicted_display_time.as_nanos(), fs.predicted_display_period.as_nanos());
+
+    control.set_stepped(true);
+    let (apart, took) = run(&mut last, 200);
+    assert_eq!(apart, [period; 200]);
+    assert!(took < 100 * period, "200 frames took {} ms", took / 1_000_000);
+    let info = xr::HapticActionInfo {
+        ty: xr::HapticActionInfo::TYPE,
+        next: std::ptr::null(),
+        action: buzz,
+        subaction_path: xr::Path::NULL,
+    };
+    let pulse = xr::HapticVibration {
+        ty: xr::HapticVibration::TYPE,
+        next: std::ptr::null(),
+        duration: xr::Duration::from_nanos(period * 5 / 2),
+        frequency: 160.0,
+        amplitude: 0.8,
+    };
+    let sent = unsafe { crate::input::apply_haptic(app.session, &info, &pulse as *const _ as *const xr::HapticBaseHeader) };
+    assert_eq!(sent, xr::Result::SUCCESS);
+
+    // Real time again: frames wait a period, not until the wall clock has caught up.
+    control.set_stepped(false);
+    let (apart, took) = run(&mut last, 10);
+    assert!(apart.iter().all(|d| *d > 0), "{apart:?}");
+    assert!((8 * period..100 * period).contains(&took), "10 frames took {} ms", took / 1_000_000);
+    assert_eq!(api("state", json!({}))["session"]["haptics"][0]["amplitude"], 0.0, "the pulse has ended");
+    // The events' time goes with the frames'.
+    let now = crate::state::rt().sessions[&app.session.into_raw()].headset.now();
+    assert!((now - last).abs() < 50 * period, "{} ms apart", (now - last) / 1_000_000);
+
+    control.set_stepped(true);
+    assert_eq!(run(&mut last, 3).0, [period; 3]);
+}
+
+/// Stepped frames run ahead of the system clock: what the app converts from it,
+/// and its next session, go on from there.
+#[test]
+fn converted_times_and_the_next_session_are_ahead_too() {
+    let mut app = App::with(xr::Version::new(1, 0, 0), &["XR_KHR_vulkan_enable2", "XR_KHR_convert_timespec_time"]);
+    let from = function(app.instance, "xrConvertTimespecTimeToTimeKHR").unwrap();
+    let from = unsafe { std::mem::transmute::<xr::pfn::VoidFunction, xr::pfn::ConvertTimespecTimeToTimeKHR>(from) };
+    let to = function(app.instance, "xrConvertTimeToTimespecTimeKHR").unwrap();
+    let to = unsafe { std::mem::transmute::<xr::pfn::VoidFunction, xr::pfn::ConvertTimeToTimespecTimeKHR>(to) };
+    app.run();
+    let (view, stage) = (app.space(xr::ReferenceSpaceType::VIEW).unwrap(), app.space(xr::ReferenceSpaceType::STAGE).unwrap());
+    let control = crate::control::current_control().unwrap();
+    let now_is_the_newest_frame = |x: f32| {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let (mut time, mut back) = (xr::Time::from_nanos(0), ts);
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+            assert_eq!(from(app.instance, &ts, &mut time), xr::Result::SUCCESS);
+            assert_eq!(to(app.instance, time, &mut back), xr::Result::SUCCESS);
+        }
+        assert_eq!((back.tv_sec, back.tv_nsec), (ts.tv_sec, ts.tv_nsec));
+        // (Or the one before: a frame is shown a period after it starts.)
+        let at = app.locate(view, stage, time).unwrap().0.pose.position.x;
+        assert!((x - 1.5..x + 0.5).contains(&at), "the head at {at} m, wanted {x}");
+    };
+    control.set_stepped(true);
+    let mut last = 0;
+    let mut step = |x: f32| {
+        control.set_head(Some([x, 1.6, 0.0]), None, None);
+        let fs = app.frame();
+        last = fs.predicted_display_time.as_nanos();
+        fs.predicted_display_period.as_nanos()
+    };
+    let period = (1..=200).map(|i| step(i as f32)).last().unwrap();
+    now_is_the_newest_frame(200.0);
+    control.set_stepped(false);
+    for i in 201..=210 {
+        step(i as f32);
+    }
+    now_is_the_newest_frame(210.0);
+
+    for stepped in [true, false] {
+        app.destroy_session();
+        control.set_stepped(stepped);
+        app.create_session();
+        let now = crate::state::rt().sessions[&app.session.into_raw()].headset.now();
+        assert!(now >= last - period, "the events' time went back {} ms", (last - now) / 1_000_000);
+        app.begin();
+        let first = app.frame().predicted_display_time.as_nanos();
+        assert!(first > last, "display times went back {} ms", (last - first) / 1_000_000);
+        last = first;
+    }
+}
+
+#[test]
 fn events_carry_the_stepped_clocks_time() {
     let app = App::new();
     app.run();

@@ -2020,14 +2020,15 @@ def s_stepped():
     n = 180
     app.run(render, frames=n)
     wall = time.perf_counter() - t0
-    period = round(1e9 / 90)
+    period = round(1e9 / 30)
     steps = {b - a for a, b in zip(times, times[1:])}
     c.ok('display times exactly one period apart', steps == {period} or steps == {period - 1, period, period + 1}, sorted(steps)[:5])
     end = app.locate(view, app.stage).pose.position
     walked = start.z - end.z
     # Walking starts with the first frame; xrWaitFrame steps the user before each frame.
     c.near('walked exactly frames x period x 1.4 m/s (m)', walked, n * period / 1e9 * 1.4, 0.001)
-    c.ok('frames do not wait for real time (this Python app is the limit)', True, f'{n} frames in {wall:.2f} s')
+    c.ok('frames do not wait for real time (30 Hz; this Python app is the limit)', wall < 0.8 * n * period / 1e9,
+         f'{n} frames in {wall:.2f} s')
     _, state = ctl.get('/v1/state')
     c.ok('state: stepped clock', state['session']['clock']['stepped'], state['session']['clock'])
     # Pause, step, resume: the frame loop runs on another thread now.
@@ -2051,7 +2052,7 @@ def s_stepped():
     f1 = ctl.get('/v1/state')[1]['session']['frame']
     c.ok('paused: no frames', f1 - f0 <= 1, (f0, f1))
     st, r = ctl.post('/v1/clock', {'step': 10, 'wait': True})
-    c.ok('step 10: exactly ten more frames', st == 200 and r['frame'] - f1 in (10, 11), (f1, r))
+    c.ok('step 10: exactly ten more frames', st == 200 and r['frame'] - f1 == 10, (f1, r))
     time.sleep(0.2)
     f2 = ctl.get('/v1/state')[1]['session']['frame']
     c.ok('still paused after the steps', f2 - r['frame'] <= 1, (r['frame'], f2))
@@ -2547,8 +2548,10 @@ def s_script_api():
     ctl = Control()
     acts = Actions(app)
     eyes = eye_swapchains(app)
+    times = []
 
     def render(i, views, fs):
+        times.append(fs.predictedDisplayTime)
         acts.sync()
         paint_eyes(app, eyes, [RED, GREEN])
         return [app.projection(eyes, views)]
@@ -2651,6 +2654,8 @@ def s_script_api():
              (u['yaw'], u['controllers'][0]['input']['trigger']))
     finally:
         end()
+    c.ok('display times never go back, also as scripts take the clock and hand it back',
+         all(b > a for a, b in zip(times, times[1:])), min((b - a for a, b in zip(times, times[1:])), default=0))
     app.stop()
     return c
 
@@ -2700,7 +2705,9 @@ TESTS = {
     'frames': ('frames', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'eye_gaze': ('eye_gaze', {'XRMIMIC_DEVICE': 'questpro', 'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'control_token': ('control_token', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CONTROL_TOKEN': 's3cret'}, False),
-    'stepped_clock': ('stepped', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CLOCK': 'step', 'XRMIMIC_TEST_MOVE': '1'}, False),
+    # 30 Hz: slow enough that even this app's frames come faster when none of them waits.
+    'stepped_clock': ('stepped', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CLOCK': 'step', 'XRMIMIC_TEST_MOVE': '1',
+                                  'XRMIMIC_REFRESH': '30'}, False),
     'binding_paths': ('binding_paths', {}, False),
     'palm_pose': ('palm_pose', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'user_presence': ('user_presence', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),

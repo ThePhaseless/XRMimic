@@ -411,7 +411,10 @@ last: the time, the call and its result and duration, errors in red. Click one
 for the rest: its number and thread, its arguments as the app passed them
 (structs read from the app's pointers, paths and action names spelled out) and,
 after a successful call, what the runtime wrote back. It keeps the last 50,000
-calls (Chrome makes about 5,000 a second while a session runs).
+calls (Chrome makes about 5,000 a second while a session runs), and beyond them
+up to as many again of the older calls that are not per-frame, so the frame loop
+does not push out what happens once. `/v1/calls` returns those too; the tab
+shows them with **Hide per-frame** on.
 
 - **Filter** shows only calls containing the text (name, arguments, outputs or result).
 - **Live** follows new calls; picking a call or scrolling up pauses it.
@@ -788,7 +791,8 @@ Chrome 157 and newer can do WebXR through OpenXR on Linux, behind
 XRMimic builds there as `libxrmimic_runtime.so`: it creates Chrome's Vulkan instance
 and device, hands out swapchain images on that device, and simulates the user
 exactly as on Windows. It also offers `XR_KHR_convert_timespec_time` (XrTime
-is `CLOCK_MONOTONIC` in nanoseconds), which LÖVR requires.
+is `CLOCK_MONOTONIC` in nanoseconds, plus what the frame-stepped clock has run
+ahead of it), which LÖVR requires.
 
 With a display (`WAYLAND_DISPLAY` or `DISPLAY` set) the headset window opens
 as on Windows, under Wayland or X11: the same bar and inspector, mouse and
@@ -859,9 +863,9 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 | `POST /v1/views` (or `/v1/window`) `{"depth": true, "centre": false, "reproject": false, "mask": true, "panel": true, "tab": "calls", "help": false}` | the window's views, the lens mask, the side panel, its tab (Input, Device, Calls, Library; opens the panel) and the help, any subset; without a window (Linux headless) only `depth` applies, to window captures, and the rest is an error |
 | `POST /v1/keys` `{"down": "w", "up": ["w"], "press": "h", "release_all": true, "drag": {"kind": "look", "dx": 40, "dy": 0}, "wheel": 1}` | the window's keyboard and mouse, as if typed on it: hold and let go of keys (W A S D Q E, Shift, Ctrl, arrows, I J K L, F G M 1 2 3, ...), press a toggle (H hands, P presence, R reset, Tab hands over, F9 record), a drag (`look`, `pan`, `hand`, `hand_turn`, in pixels) or wheel notches; answers with the keys held |
 | `POST /v1/active_hand` `{"hand": "left"}` | the hand the keyboard's controller keys drive |
-| `GET /v1/calls?name=xrEndFrame&since=0&limit=200` (or `POST`) | the app's OpenXR calls as the Calls tab lists them (sequence, time, arguments, result, per-frame or not); `last` is the newest sequence number |
+| `GET /v1/calls?name=xrEndFrame&since=0&limit=200` (or `POST`) | the app's OpenXR calls as the Calls tab lists them (sequence, time, arguments, result, per-frame or not), newest last: the newest `limit` (200) of those after `since`; `last` is the newest sequence number. `truncated`: more than `limit` match (ask again with the same `since` and a larger `limit`). `dropped`: some that would match are no longer kept (see the [Calls tab](#calls-tab)), so a call missing from the list may still have been made |
 | `POST /v1/close` | close the headset window (the session steps down to STOPPING, then IDLE and EXITING) |
-| `POST /v1/clock` `{"paused": true}`, `{"step": 10, "wait": true}`, `{"paused": false}` | hold frames back, let a number through (and wait until the app has ended them), resume; a new session needs one frame to get from READY to FOCUSED |
+| `POST /v1/clock` `{"paused": true}`, `{"step": 10, "wait": true}`, `{"paused": false}` | hold frames back; let a number through (only while they are held, else 409); resume. With `wait` the answer comes once the app has ended the frames let through and the one it was in the middle of, or is a 408 with `ok: false` after 10 s without a frame (what is left of the step is then taken back). A new session needs one frame to get from READY to FOCUSED |
 | `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=5000` | until the app has ended frame N and/or the session is in that state (408 on timeout). A state asked for alone also counts when the session only passed through it since the request; with no session, `EXITING` does when the last one ended so. The wait lets no held frame through, and `FOCUSED` needs one |
 | `GET /v1/capture/eyes?format=png` (or `bmp`) | the eyes side by side, as the app drew them: of a frame that starts after the request, or, while frames are held back, of the last one the app ended |
 | `GET /v1/capture/window?format=png` | the headset window, drawn after the request |
@@ -872,10 +876,23 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 | `POST /v1/record` `{"on": true, "path": "rec.rhai"}`, `{"on": false}` | start recording the user; stop and write the recording (answers with its path, frames and text) |
 
 `XRMIMIC_CONTROL_TOKEN=<token>` makes every request carry
-`Authorization: Bearer <token>`. The control API's held inputs combine with
-the keyboard, the gamepad and the Input tab like those do with each other.
-Inputs also take the short names `a` / `x` (`button_lower`), `b` / `y`
-(`button_upper`), `grip` (`squeeze`) and `stick` (`thumbstick`).
+`Authorization: Bearer <token>`. Set but empty, it keeps the API off, and the
+log says so. The token is optional, but the API runs scripts, and scripts write
+files: without one, any program on this machine can use it, and with an address
+other than loopback (`127.0.0.1`) so can any machine that reaches it (the log
+warns). Web pages cannot: without a token, a request that a browser sends for a
+page, or one to a public host name, gets a 403. IP addresses, `localhost`, names
+without a dot and names ending in `.localhost`, `.local`, `.lan`, `.internal` or
+`.home.arpa` work.
+
+An operation that takes keys answers one it does not know, or a value of the
+wrong kind, with a 400 that names it, and changes nothing. A body over 8 MiB gets
+a 413.
+
+The control API's held inputs combine with the keyboard, the gamepad and the
+Input tab like those do with each other. Inputs also take the short
+names `a` / `x` (`button_lower`), `b` / `y` (`button_upper`), `grip` (`squeeze`)
+and `stick` (`thumbstick`).
 
 **Losing a controller.** `hand_hidden` puts a hand or controller out of the
 cameras' view: its poses are lost, and a controller's buttons still work.
@@ -908,10 +925,12 @@ free) gets a 504 that says so: pause it first.
 for real time; display times advance exactly one period per frame, and the
 simulated user moves exactly one period per frame (its walk, turn and the
 control API's moves), so a run comes out the same every time and as fast as
-the app renders. Haptics play on this clock too, and the times of action
-changes and events are the start of the last frame. With
-`POST /v1/clock {"paused": true}` frames wait until the
-test lets them through, one or many at a time.
+the app renders. Display times then run ahead of the wall clock. They stay ahead
+when a script hands the clock back, and in the app's next session, so they never
+go backwards; the functions that convert between XrTime and the system clock
+count that in. Haptics play on this clock too, and the times of action changes
+and events are the start of the last frame. With `POST /v1/clock {"paused": true}` frames wait until the test
+lets them through, one or many at a time.
 
 The API runs where the headset does: in the app's process, or in
 `xrmimic-server` (below). An app in Chrome's sandbox cannot listen on a port,
@@ -974,14 +993,14 @@ so the same script on the same app sees the same frames every time.
 | `set_user(#{...})` | set the user exactly, as `POST /v1/user` (what recordings write) |
 | `turn(#{yaw: r, pitch: r}, frames)`, `walk([dx, dy, dz], frames)` | turn the head by, or move it by (STAGE metres), evenly over that many frames |
 | `frames(n)`, `frame()` | let `n` frames through and wait until the app ended them; the frames ended so far |
-| `wait_state("FOCUSED", timeout_ms)` | until the session is in that state (true) or the time is up (false); frames go through one at a time meanwhile |
+| `wait_state("FOCUSED", timeout_ms)` | until the session is in that state (true) or the time is up (false); frames go through one at a time meanwhile. To wait for the app's next session, give it clearly more than 5 s: with less left, `xrDestroySession` waits for the script, and the next session cannot start |
 | `realtime()`, `stepped()`, `sleep(ms)` | hand the clock back, take it again; wait in wall-clock time |
 | `state()` | everything `GET /v1/state` returns, as a map (`state().session.user.yaw`) |
 | `pixel(eye, x, y)` | `[r, g, b, a]` of the app's last frame (`eye`: 0 / 1 or `"left"` / `"right"`, pixels of that eye) |
 | `eye_size()` | `[width, height]` of one eye as the app drew it |
 | `capture("eyes.png")` | the eyes side by side as PNG (`.bmp`: BMP); relative paths are next to the script |
 | `window_pixel(x, y)`, `window_size()`, `capture_window("w.png")` | the headset window's picture (where the app's picture is in it: `state().session.window.picture`); without a window, the eyes side by side (grey depth with the Depth view) |
-| `haptics("right")` | that hand's haptics as in `GET /v1/state`: `amplitude` now, `last` vibration (`duration_ns` as sent, `played_ns`), `count`, `stops`, `history` (the last 512, with `seq` and `time_ns`) |
+| `haptics("right")` | that hand's haptics as in `GET /v1/state`: `amplitude` now, `last` vibration (`duration_ns` as sent, `played_ns`), `count`, `stops`, `history` (the last 512, with `seq` and `time_ns`: on the stepped clock the start of the frame, else the system clock, which display times may be ahead of) |
 | `states()`, `profile()`, `dpad("right")` | the session states so far; the current interaction profile; that hand's dpad bindings (`dpad("right").thumbstick.up`) |
 | `calls("xrEndFrame")`, `calls("xrEndFrame", n)` | the app's calls to that function (the last 200, or `n`), with `args`, `result`, `per_frame` (in the app's process only, as `called`) |
 | `called("xrLocateHandJointsEXT")` | how many times the app called that function (counted where the script runs: with `xrmimic-server`, the app's calls are in its own process and this reads 0) |
@@ -1029,7 +1048,8 @@ Each script runs headless (`XRMIMIC_HIDDEN=1`, `XRMIMIC_SCRIPT`,
 `XRMIMIC_SCRIPT_REPORT`, `XRMIMIC_SCRIPT_EXIT=1`, `XR_RUNTIME_JSON` at this
 build, a device file and recordings folder of its own) in a fresh process of
 its app; the runner prints PASS / FAIL / SKIP with the checks, frames and
-milliseconds, and trusts the report. On Linux the `scene` scripts are
+milliseconds, and trusts the report and the exit code of the app (with
+`--server`, the server's too). On Linux the `scene` scripts are
 skipped; with `--server`, `calls` is (the app's calls are counted in its own
 process). To add one, write
 `tests/scripts/<feature>.rhai`: comment lines at the top say what it checks
@@ -1123,7 +1143,10 @@ message), `results` (every check), `error` (a script error, with its line),
 `log`, `frames` and `duration_ms`. `XRMIMIC_SCRIPT_EXIT=1` asks the app to
 quit when the script ends (as closing the window does); a failed script ends
 the process with exit code 1 once the session is gone, and a process still
-running 15 s later ends with 0 (passed) or 1.
+running 15 s later is ended with 4 (the script passed, but the app did not quit)
+or 1. The report is written before that, so check the exit code as well: only it
+shows an app that hung or crashed on the way out. With `xrmimic-server` the code
+is the server's, which ends with 0 or 1 once the app's session is gone.
 
 **Recording.** The window's **Record** button (or F9), or
 `POST /v1/record {"on": true}`, records the user while you play: each frame

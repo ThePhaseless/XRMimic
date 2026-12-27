@@ -45,10 +45,10 @@ Never change the system's OpenXR runtime; never kill processes by name.
 3. **End only the processes you started, by their PID.** Never use
    `taskkill /IM chrome.exe` or `Stop-Process -Name`: the user's own Chrome or
    editor would die with it. `xrmimic-test.py` already ends what it started.
-4. **Trust the report, then look at the pictures.** The exit code and
-   `report.json` say pass or fail. A `capture()` PNG shows what the app really
-   drew. Open it when a check fails, or when the user asks what something
-   looks like.
+4. **Trust the exit code, then look at the pictures.** It says pass or fail.
+   `report.json` has the checks, but not whether the app crashed or hung after
+   them. A `capture()` PNG shows what the app really drew. Open it when a check
+   fails, or when the user asks what something looks like.
 5. **Scripts are deterministic:** the same script on the same build gives the
    same frames. A flaky result is a real finding (a race in the app, or a
    check that is too tight), not noise to retry away.
@@ -83,10 +83,12 @@ FAIL  5 checks, 1 failed, 140 frames, 2210 ms
   output: C:\...\xrmimic-out\menu
 ```
 
-**Exit code:** `0` passed, `1` a check failed (or the script had an error),
-and `2` the run never got a report. A `2` means the app did not start a
-session, Chrome was not found, or the run timed out. Read the logs in the
-output folder.
+**Exit code:** `0` passed, `1` failed, and `2` the run never got a report. A
+`1` means that a check failed, the script had an error or checked nothing (no
+`expect` or `require` ran), or the app crashed or did not quit within 15 s
+after the script; the lines under `FAIL` say which. A `2` means the app did
+not start a session, Chrome was not found, or the run timed out. Read the logs
+in the output folder.
 
 **The output folder** is `--out`, by default `xrmimic-out\<script name>` next
 to the script. It holds:
@@ -185,7 +187,7 @@ expect(p[0] > 200 && p[1] > 200, "the menu's white panel is in front of the user
 
 | Function | Does |
 | --- | --- |
-| `wait_state("FOCUSED", ms)` | lets frames through one at a time until the session is in that state; returns true, or false once the time is up. States: `IDLE READY SYNCHRONIZED VISIBLE FOCUSED STOPPING LOSS_PENDING EXITING` |
+| `wait_state("FOCUSED", ms)` | lets frames through one at a time until the session is in that state; returns true, or false once the time is up. For the app's next session, give it clearly more than 5000. States: `IDLE READY SYNCHRONIZED VISIBLE FOCUSED STOPPING LOSS_PENDING EXITING` |
 | `frames(n)` | lets `n` frames through and waits until the app has ended them |
 | `frame()` | the frames the app has ended so far |
 | `states()` | every state the session went through |
@@ -357,6 +359,7 @@ gives the same frames. To turn a recording into a test, add `expect` and
 | `wait_state("FOCUSED")` false | `state().session.states` in a `log()` shows where it got to. Some apps wait for input, a menu choice, or a loading screen first |
 | a pixel check fails | open the PNG in the output folder. Most often the coordinates are off, or the app hadn't finished a fade: add `frames()` |
 | the web run says it could not enter VR | the page has no "Enter VR" button the default can find: pass `--enter` |
+| "the app did not quit after the script" | the headset closes at the end, and the app has 15 s to leave VR and quit. It hung in its shutdown, or goes on without VR: make it quit when its session is `EXITING` |
 | times out | a long first start (shader compiles): raise `--timeout`. Or the app is waiting for something only a person would do |
 | a check passes alone but fails in a sequence | inputs held by `controller()` stay held until `release()`. A script that forgets to release leaks into the next step |
 

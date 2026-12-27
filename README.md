@@ -135,7 +135,9 @@ The test runner starts a Windows app on it through Wine or Proton with
 
 **What a build downloads.** The crates in `Cargo.lock`, compushady at the one
 commit the `Cargo.toml` files name, and the shader compiler (DXC) that
-compushady's build script fetches and checks by its SHA-256. To keep building
+compushady's build script fetches and checks by its SHA-256. On x86_64
+Linux `tools/linux/package-windows.sh` fetches Microsoft's own build of it
+instead, checked the same way. To keep building
 should any of them go away, keep a copy: `cargo vendor` for the crates,
 compushady included, and the DXC libraries from the `.compushady-dxc` folder
 under `target/release`, which an offline build takes from where

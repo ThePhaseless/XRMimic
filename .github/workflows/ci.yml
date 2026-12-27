@@ -15,9 +15,8 @@ jobs:
       - run: cargo test --workspace --locked
       - run: python3 tests/runner_test.py
       - run: cargo build --release --locked --lib --bins --examples
-      # shortcut: on Mesa's software Vulkan, where nobody has seen them pass yet; drop continue-on-error once they do.
+      # On Mesa's software Vulkan.
       - run: python3 tests/scripts.py -j 2 -v
-        continue-on-error: true
         env:
           CHROME: none
   windows:

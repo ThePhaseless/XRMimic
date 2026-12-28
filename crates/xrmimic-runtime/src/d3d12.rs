@@ -438,9 +438,7 @@ impl Bridge {
             return Ok(None);
         }
         let v = unsafe { self.record_and_submit(&copies) }.map_err(|e| format!("D3D12 frame copy failed: {e:?}"))?;
-        unsafe {
-            let _ = self.ctx4.Wait(&self._fence, v);
-        }
+        unsafe { wait(&self.fence12, v) };
         Ok(Some(v + 1))
     }
 
@@ -537,10 +535,10 @@ impl Bridge {
         list.ResourceBarrier(&after);
         list.Close()?;
 
-        // Wait until the D3D11 side has read the last copies; signal this one.
-        if self.read > 0 {
-            self.queue.Wait(&self.fence12, self.read)?;
-        }
+        // Wait on the CPU until the D3D11 side has read the last copies. A wait on the app's queue would leave it
+        // depending on a submission of another device, and NVIDIA's Linux driver can hold its lock against that
+        // submission while it waits for the app's queue (vkFreeMemory): both then wait for ever.
+        wait(&self.fence12, self.read);
         self.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
         self.value = self.value.max(self.read) + 1;
         self.queue.Signal(&self.fence12, self.value)?;
